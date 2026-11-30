@@ -3,26 +3,20 @@
 Сбор телеметрии вызовов MCP, входящих параметров и количества результатов; отправка в **Metrix** после ответа клиенту.
 Composer-пакет `mcpstat/php-sdk` не зависит от файлов приложения или приёмника Metrix.
 Исходный код: [mcpstattech/php-sdk](https://github.com/mcpstattech/php-sdk).
-Текущая реализация для планируемой версии 0.3 наблюдает синхронные `tools/call` и отдельно
+Версия 0.3 наблюдает синхронные `tools/call` и отдельно
 HTTP GET/DELETE в Yii2/PHP-FPM. Отдельного отправителя и дисковой очереди нет.
 
 ## Подключение пакета
 
-До регистрации в Packagist используйте Composer VCS repository в приложении-потребителе:
+Пакет опубликован в [Packagist](https://packagist.org/packages/mcpstat/php-sdk).
+Установка в приложение:
 
-```json
-{
-    "repositories": [
-        {
-            "type": "vcs",
-            "url": "https://github.com/mcpstattech/php-sdk"
-        }
-    ],
-    "require": {
-        "mcpstat/php-sdk": "dev-main"
-    }
-}
+```sh
+composer require mcpstat/php-sdk
 ```
+
+Composer выбирает стабильную версию; отдельная настройка `repositories` не требуется.
+Чтобы явно ограничить обновления веткой 0.3, используйте `composer require mcpstat/php-sdk:^0.3`.
 
 Для локальной разработки можно использовать соседний к приложению каталог `mcpstat-sdk/php-sdk`
 через path repository. Путь относителен `composer.json` потребителя:
@@ -44,13 +38,6 @@ HTTP GET/DELETE в Yii2/PHP-FPM. Отдельного отправителя и 
 }
 ```
 
-После регистрации пакета в Packagist и выпуска тега `v0.3.0` установка будет выполняться командой:
-
-```sh
-composer require mcpstat/php-sdk:^0.3
-```
-
-Установка через Packagist станет доступна после регистрации и выпуска тега.
 Пакет не устанавливает себя в приложение автоматически.
 При смене источника установки namespace `McpStat` и интерфейс пакета сохраняются.
 
@@ -308,7 +295,7 @@ python3 tests/transport_http.py
 HTTP-ошибки и подтверждение 202, включая задержку дольше двух секунд при стандартном таймауте SDK.
 Рабочее приложение, базы и настоящий Metrix не используются.
 
-## CI и подготовка репозитория
+## CI и выпуск версий
 
 Workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) находится в корне репозитория `php-sdk`.
 
@@ -323,7 +310,9 @@ Workflow не публикует пакет, не создаёт теги и н�
 Синтаксис workflow описан в [документации GitHub Actions](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax).
 
 Пакет распространяется по [лицензии MIT](LICENSE); в `composer.json` указано `license: MIT`.
-CI проверяет метаданные Composer с `--strict`. Регистрация Packagist и выпуск тега выполняются отдельно.
+CI проверяет метаданные Composer с `--strict`. Версии пакета определяются Git-тегами вида `v0.3.0`.
+Автоматическое обновление Packagist пока не настроено: после выпуска нового тега запускайте
+Update на странице пакета в Packagist.
 
 SDK отправляет `schema_version = 2`; счётчик определяется ключом. В конфигурации и пакете нет
 `server_id` или `counter_id`. Пример конфигурации временно принимает прежнюю переменную
