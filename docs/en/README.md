@@ -14,7 +14,7 @@ composer require mcpstat/php-sdk
 ```
 
 Composer selects a stable version; no custom `repositories` configuration is required.
-This checkout prepares **0.4.0**, which is not published yet. Stable installation will not include
+This checkout prepares **0.5.0**, which is not published yet. Stable installation will not include
 these changes until a release tag is published. See [CHANGELOG](../../CHANGELOG.md) for migration from 0.3.
 
 For local development, you can use a sibling `mcpstat-sdk/php-sdk` directory as a path repository.
@@ -79,6 +79,63 @@ The default endpoint is `https://metrix.mcpstat.com/v1/events`; explicitly set `
 for local HTTP. Keep keys in the environment and required settings in tracked configuration.
 Use one Client per counter key and bounded batch of events. In long-running processes, call `flush()`
 between jobs or batches. The SDK registers no global shutdown handlers and does not manage application responses.
+
+## Unified Streamable HTTP integration
+
+One StreamableHttpIntegration connects the dispatcher, HTTP middleware, Client, and shared metadata.
+The application supplies environment settings, an opaque user ID, and the argument capture decision.
+The SDK extracts protocol metadata from the HTTP request.
+
+```php
+use McpStat\Client;
+use McpStat\Config;
+use McpStat\Integration\McpSdk\StreamableHttpIntegration;
+
+$client = new Client(new Config(api_key: (string) getenv('MCPSTAT_COUNTER_KEY')));
+$integration = new StreamableHttpIntegration(
+    $client,
+    metadata: [
+        'mcp_user_id' => $opaque_authenticated_user_id,
+    ],
+    result_path: 'items',
+);
+$integration->track($builder);
+$server = $builder->build();
+// Put $integration->middleware() first in the existing secured transport middleware stack.
+// After finishing the response, the application calls $integration->flush().
+```
+
+The complete [Streamable HTTP example](../../examples/streamable-http.php) uses the native MCP transport,
+preserves security middleware, and delivers after the response under PHP-FPM.
+track() returns the same Builder; middleware() returns this object's middleware;
+flush() sends the original Client's buffer. Repeated track() with the same object and Builder is safe.
+Use a separate integration for another key or user metadata configuration. Reusing one integration across
+HTTP requests does not mix their protocol context: process() scopes it to the request, restores it in finally,
+and isolates concurrent Fibers. New Fibers do not automatically inherit HTTP context. Completion of suspended
+MCP calls involving sampling/elicitation remains unsupported.
+
+For POST, middleware supplies context to the dispatcher without creating a separate HTTP event.
+GET/DELETE produce http_request with the same shared metadata. The current request's protocol version
+wins over session and static metadata. Only a single Mcp-Protocol-Version value recognized by the installed
+MCP SDK's ProtocolVersion enum is accepted. An absent header gives 2025-03-26, matching the tested transport.
+Empty, repeated, or unsupported values are not exported as HTTP request versions; the native
+ProtocolVersionMiddleware owns request rejection. The SDK changes no headers, arguments, responses, or access
+settings. Tool session IDs come from the MCP session, not an HTTP header override; GET/DELETE hash the session
+header. Do not supply mcp_protocol_version, session_id, or transport manually when using this integration.
+
+### Counting with result_path
+
+result_path is a dot-separated sequence of field names: items, results, or data.items.
+It is a simple path without JSONPath, wildcards, or automatic field selection. structuredContent takes
+precedence; JSON from a single TextContent is parsed only when structuredContent is absent.
+A found empty list gives 0. Missing fields, null, objects, strings, malformed JSON, or multiple text blocks
+mean an unknown count: result_count is omitted. Even an empty response without the configured field does not
+mean 0. Tool errors receive no result_count.
+
+Use the existing result_counter for heterogeneous application formats. result_path and result_counter
+cannot be supplied together; configuration errors are reported when constructing the integration or tracking.
+With neither option, the previous root-list counting behavior is preserved. result_path is also an additional
+named argument to McpStat::track() and McpStatEventDispatcher.
 
 ## MCP integration with track()
 
@@ -159,7 +216,7 @@ or null. Counter failures preserve the tool response and event, omitting result_
 
 ### HTTP and application lifecycle
 
-For Streamable HTTP, add `new McpStatHttpMiddleware($client, $metadata)` from
+For separate wiring without StreamableHttpIntegration, add `new McpStatHttpMiddleware($client, $metadata)` from
 `McpStat\Integration\McpSdk` before the existing security middleware; preserve that stack.
 Use the same Client and consistent metadata for the dispatcher and middleware. The middleware observes only
 GET/DELETE, without a second POST event. Original PSR-7 responses and handler exceptions are preserved.

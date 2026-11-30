@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 — Unreleased
+## 0.5.0 — Unreleased
 
 One package now combines a framework-independent telemetry core and optional MCP instrumentation.
 The Client, Config, CallObservation, FlushResult, validation, buffering, and transport APIs retain
@@ -9,6 +9,13 @@ PHP 8.1+, ext-curl, and ext-mbstring remain required; there are no third-party P
 
 ### Added
 
+- StreamableHttpIntegration owns shared Client/metadata wiring for Builder observation and HTTP middleware,
+  exposing track(), middleware(), and flush(). HTTP context is scoped to a request and isolated across Fibers.
+- POST requests supply their validated MCP protocol version to the tool observer without a duplicate HTTP event.
+  GET/DELETE use the same shared metadata. Native security middleware still owns request rejection.
+- Optional result_path counts a list inside structuredContent or single-block text JSON; missing or non-list
+  values remain unknown. result_counter remains available for custom formats; combining both is rejected.
+- Existing static track() and direct dispatcher/middleware APIs remain available with their original arguments.
 - McpStat::track() attaches observation to the official MCP Builder before build(), preserves the
   application's existing dispatcher, and prevents duplicate registration with identical settings.
   Conflicting registration fails explicitly without replacing the current dispatcher.
@@ -28,15 +35,21 @@ PHP 8.1+, ext-curl, and ext-mbstring remain required; there are no third-party P
 - The dispatcher no longer assumes streamable_http. Supply a known transport in metadata;
   the HTTP middleware always marks its GET/DELETE observations as streamable_http.
 
+### Versioning
+
+0.4.0 was developed on main but was not tagged or published. This release includes those changes;
+there is no intermediate 0.4 release to install.
+
 ### Migration from 0.3
 
 1. Keep Client and Config setup. Replace manual dispatcher wiring with McpStat::track(), or keep
    using McpStatEventDispatcher directly. Existing MCP class names and constructor arguments remain;
    capture_arguments is an additional optional final argument.
-2. Pass metadata and your existing result_counter to track(). The SDK hashes the session ID;
+2. Prefer StreamableHttpIntegration for HTTP. Pass metadata and either result_path or your existing result_counter.
+   The SDK hashes the session ID;
    applications still supply an opaque authenticated mcp_user_id. Enable argument capture only
    after checking the data policy; masking field names cannot find every secret inside free text.
-3. Keep McpStatHttpMiddleware before the existing security middleware, with the same Client and metadata.
+3. Put the integration's middleware() before existing security middleware. Legacy separate wiring still works.
 4. Replace YiiAfterResponse::register() with an application-owned after-send handler. Under PHP-FPM,
    flush only after successfully finishing the response. In workers, flush between jobs and on graceful exit.
 5. Monitor FlushResult and getStats(). There is still one HTTP attempt, with no background sender or retry.
@@ -52,7 +65,7 @@ client SSE transport vulnerability fixed in 0.7.1:
 The SDK does not update application dependencies automatically.
 
 Replace examples/yii2-config.php and examples/mcp-studio.php with the
-[MCP](examples/mcp-server.php), [basic](examples/basic.php), [PHP-FPM](examples/php-fpm.php),
+[Streamable HTTP](examples/streamable-http.php), [MCP](examples/mcp-server.php), [basic](examples/basic.php), [PHP-FPM](examples/php-fpm.php),
 or [worker](examples/worker.php) examples. Resolve environment variables in application configuration.
 
 Tests use the package's own Composer autoloader; MCPSTAT_SDK_TEST_AUTOLOAD is no longer used.

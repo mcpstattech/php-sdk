@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace McpStat\Integration\McpSdk;
 
 use Closure;
+use InvalidArgumentException;
 use Mcp\Event\ErrorEvent;
 use Mcp\Event\RequestEvent;
 use Mcp\Event\ResponseEvent;
@@ -31,7 +32,13 @@ final class McpStatEventDispatcher implements EventDispatcherInterface
         private readonly array $metadata = [],
         private readonly ?Closure $result_counter = null,
         private readonly bool $capture_arguments = false,
+        private readonly ?string $result_path = null,
+        private readonly ?Closure $metadata_provider = null,
     ) {
+        if ($result_path !== null && ($result_counter !== null
+            || !EventValidator::validString($result_path, 256) || in_array('', explode('.', $result_path), true))) {
+            throw new InvalidArgumentException('Use a non-empty dot-separated result_path or a result_counter.');
+        }
         $this->pending = new WeakMap();
     }
 
@@ -73,9 +80,12 @@ final class McpStatEventDispatcher implements EventDispatcherInterface
                             // Ошибка сериализации аргументов не должна терять сам факт вызова.
                         }
                     }
+                    $http_metadata = $this->metadata_provider !== null ? ($this->metadata_provider)() : [];
+                    // Сессию берём из MCP, а версию текущего HTTP-запроса — из его контекста.
+                    unset($http_metadata['session_id']);
                     $this->pending[$request] = $this->client->startToolCall(
                         $request->name,
-                        $metadata + $this->metadata,
+                        $http_metadata + $metadata + $this->metadata,
                     );
                 }
                 return $event;
@@ -143,6 +153,18 @@ final class McpStatEventDispatcher implements EventDispatcherInterface
         $data = $result->structuredContent;
         if ($data === null && count($result->content) === 1 && $result->content[0] instanceof TextContent) {
             $data = json_decode($result->content[0]->text, false, 32);
+        }
+        if ($this->result_path !== null) {
+            foreach (explode('.', $this->result_path) as $field) {
+                if (is_array($data) && array_key_exists($field, $data)) {
+                    $data = $data[$field];
+                } elseif (is_object($data) && property_exists($data, $field)) {
+                    $data = $data->{$field};
+                } else {
+                    return null;
+                }
+            }
+            return is_array($data) && array_is_list($data) ? count($data) : null;
         }
         if (is_array($data) && array_is_list($data)) {
             return count($data);

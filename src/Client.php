@@ -12,7 +12,7 @@ use Throwable;
 
 final class Client
 {
-    public const VERSION = '0.4.0';
+    public const VERSION = '0.5.0';
 
     private array $events = [];
     private array $event_ids = [];

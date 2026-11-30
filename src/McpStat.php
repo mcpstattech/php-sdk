@@ -26,6 +26,8 @@ final class McpStat
         array $metadata = [],
         ?Closure $result_counter = null,
         bool $capture_arguments = false,
+        ?string $result_path = null,
+        ?Closure $metadata_provider = null,
     ): Builder {
         if (!class_exists(RequestEvent::class) || !class_exists(ResponseEvent::class)
             || !class_exists(ErrorEvent::class) || !method_exists($builder, 'setEventDispatcher')
@@ -40,7 +42,7 @@ final class McpStat
         }
 
         self::$registrations ??= new WeakMap();
-        $options = [$client, $metadata, $result_counter, $capture_arguments];
+        $options = [$client, $metadata, $result_counter, $capture_arguments, $result_path, $metadata_provider];
         if (isset(self::$registrations[$builder])) {
             $registration = self::$registrations[$builder];
             if ($registration['options'] !== $options || $registration['dispatcher'] !== $delegate) {
@@ -53,7 +55,15 @@ final class McpStat
             throw new LogicException('MCPStat dispatcher is already installed; track a fresh builder.');
         }
 
-        $dispatcher = new McpStatEventDispatcher($client, $delegate, $metadata, $result_counter, $capture_arguments);
+        $dispatcher = new McpStatEventDispatcher(
+            $client,
+            $delegate,
+            $metadata,
+            $result_counter,
+            $capture_arguments,
+            $result_path,
+            $metadata_provider,
+        );
         $builder->setEventDispatcher($dispatcher);
         self::$registrations[$builder] = [
             'options' => $options,
