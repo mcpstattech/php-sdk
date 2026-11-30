@@ -1,6 +1,6 @@
 {
     "name": "mcpstat/php-sdk",
-    "description": "MCP telemetry for Metrix, with MCP SDK and Yii2 PHP-FPM integrations",
+    "description": "PHP SDK for MCPStat telemetry",
     "type": "library",
     "license": "MIT",
     "require": {

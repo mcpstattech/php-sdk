@@ -1,7 +1,6 @@
 # MCPStat PHP SDK
 
-Collect MCP call telemetry, input arguments, and result counts, and send them to **Metrix**.
-The core has no third-party PHP package dependencies. Optional adapters integrate with MCP SDK and Yii2/PHP-FPM.
+PHP SDK for MCPStat telemetry.
 
 ## Installation
 
