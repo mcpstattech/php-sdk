@@ -9,6 +9,8 @@
         "ext-mbstring": "*"
     },
     "require-dev": {
+        "mcp/sdk": "0.7.1",
+        "nyholm/psr7": "^1.8",
         "phpunit/phpunit": "^10.5 || ^11.5"
     },
     "autoload": {
@@ -21,13 +23,26 @@
             "McpStat\\Tests\\": "tests/"
         }
     },
-    "suggest": {
-        "mcp/sdk": "For the optional adapter: a revision with RequestEvent, ResponseEvent, ErrorEvent and Builder::setEventDispatcher",
-        "yiisoft/yii2": "For the optional Yii2 after-response integration",
-        "psr/event-dispatcher": "Provided by mcp/sdk when using its event dispatcher integration"
-    },
     "scripts": {
         "test": "phpunit --configuration phpunit.xml",
         "lint": "php tests/lint.php"
+    },
+    "suggest": {
+        "mcp/sdk": "Optional MCP integration; tested with 0.7.1 (see documentation for required extension points)"
+    },
+    "config": {
+        "allow-plugins": {
+            "php-http/discovery": false
+        }
+    },
+    "archive": {
+        "exclude": [
+            "/vendor/",
+            "/.git/",
+            "/.phpunit.cache/",
+            "/.php-cs-fixer.cache",
+            "/composer.lock",
+            "/tests/__pycache__/"
+        ]
     }
 }

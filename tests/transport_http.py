@@ -15,9 +15,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parents[1]
 fpm = os.environ.get("MCPSTAT_SDK_TEST_FPM")
-autoload = os.environ.get("MCPSTAT_SDK_TEST_AUTOLOAD")
-if not fpm or not Path(fpm).is_file() or not autoload or not Path(autoload).is_file():
-    raise SystemExit("Set MCPSTAT_SDK_TEST_FPM and MCPSTAT_SDK_TEST_AUTOLOAD (with Yii2)")
+if not fpm or not Path(fpm).is_file():
+    raise SystemExit("Set MCPSTAT_SDK_TEST_FPM to the PHP-FPM executable")
 received = []
 gate = threading.Event()
 

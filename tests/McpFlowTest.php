@@ -6,7 +6,6 @@ namespace McpStat\Tests;
 
 use Mcp\Capability\Registry\ElementReference;
 use Mcp\Capability\Registry\ReferenceHandlerInterface;
-use Mcp\Event\RequestEvent;
 use Mcp\Schema\Content\TextContent;
 use Mcp\Schema\Result\CallToolResult;
 use Mcp\Server;
@@ -14,7 +13,7 @@ use Mcp\Server\Transport\StdioTransport;
 use McpStat\Client;
 use McpStat\Config;
 use McpStat\FlushResult;
-use McpStat\Integration\McpSdk\McpStatEventDispatcher;
+use McpStat\McpStat;
 use McpStat\Transport\TransportInterface;
 use PHPUnit\Framework\TestCase;
 
@@ -22,9 +21,6 @@ final class McpFlowTest extends TestCase
 {
     public function testRealSdkKeepsCustomHandlerAndObservesPreHandlerErrors(): void
     {
-        if (!class_exists(RequestEvent::class)) {
-            self::markTestSkipped('Set MCPSTAT_SDK_TEST_AUTOLOAD to an installed mcp/sdk autoloader.');
-        }
         $sender = new class () implements TransportInterface {
             public array $batch = [];
 
@@ -41,6 +37,9 @@ final class McpFlowTest extends TestCase
             public function handle(ElementReference $reference, array $arguments): mixed
             {
                 $this->calls++;
+                if (($arguments['query'] ?? '') === 'success') {
+                    return new CallToolResult([], structuredContent: [1, 2]);
+                }
                 return CallToolResult::error([new TextContent('Synthetic RBAC denial')]);
             }
         };
@@ -56,7 +55,18 @@ final class McpFlowTest extends TestCase
             ],
             'required' => ['query'],
         ]);
-        $builder->setEventDispatcher(new McpStatEventDispatcher($client));
+        McpStat::track($builder, $client, metadata: [
+            'transport' => 'stdio',
+        ]);
+        $builder->addTool(static fn (string $query): string => $query, 'later', inputSchema: [
+            'type' => 'object',
+            'properties' => [
+                'query' => [
+                    'type' => 'string',
+                ],
+            ],
+            'required' => ['query'],
+        ]);
         $input = fopen('php://memory', 'r+');
         $output = fopen('php://memory', 'r+');
         $messages = [
@@ -102,6 +112,20 @@ final class McpFlowTest extends TestCase
                     'name' => 'unknown',
                 ],
             ],
+            [
+                'id' => 5,
+                'method' => 'tools/call',
+                'params' => [
+                    'name' => 'later',
+                    'arguments' => [
+                        'query' => 'success',
+                    ],
+                ],
+            ],
+            [
+                'id' => 6,
+                'method' => 'tools/list',
+            ],
         ];
         foreach ($messages as $message) {
             fwrite($input, json_encode([
@@ -126,12 +150,20 @@ final class McpFlowTest extends TestCase
             fclose($input);
             fclose($output);
         }
-        self::assertSame(1, $handler->calls);
+        self::assertSame(2, $handler->calls);
         self::assertTrue($responses[1]['result']['isError']);
         self::assertSame(-32602, $responses[2]['error']['code']);
         self::assertSame(-32601, $responses[3]['error']['code']);
-        self::assertSame(3, $client->flush()->accepted);
+        self::assertFalse($responses[4]['result']['isError']);
+        foreach ($responses[5]['result']['tools'] as $tool) {
+            self::assertSame(['query'], array_keys($tool['inputSchema']['properties']));
+        }
+        self::assertSame(4, $client->flush()->accepted);
         self::assertSame('test', $sender->batch['events'][0]['client_name']);
+        self::assertSame('stdio', $sender->batch['events'][0]['transport']);
+        self::assertSame('success', $sender->batch['events'][3]['outcome']);
+        self::assertSame(2, $sender->batch['events'][3]['result_count']);
+        self::assertArrayNotHasKey('input_arguments', $sender->batch['events'][3]);
         self::assertSame(
             ['tool_error', 'jsonrpc_error', 'jsonrpc_error'],
             array_column($sender->batch['events'], 'error_category')

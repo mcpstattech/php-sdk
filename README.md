@@ -1,6 +1,8 @@
 # MCPStat PHP SDK
 
-PHP SDK for MCPStat telemetry.
+PHP SDK for MCPStat telemetry: independent core and optional MCP integration in one package, without Yii.
+
+This checkout prepares **0.4.0 (unreleased)**. See [migration notes](CHANGELOG.md) for removed integrations.
 
 ## Installation
 
@@ -10,6 +12,11 @@ composer require mcpstat/php-sdk
 
 Requires PHP 8.1+, ext-curl, and ext-mbstring.
 The package is available on [Packagist](https://packagist.org/packages/mcpstat/php-sdk).
+
+Examples: [basic observation](examples/basic.php), [PHP-FPM](examples/php-fpm.php),
+[CLI/worker](examples/worker.php), and [automatic MCP observation](examples/mcp-server.php).
+Use `McpStat::track()` with an application-installed `mcp/sdk` (tested: 0.7.1).
+Argument capture is opt-in. The application owns delivery timing through `flush()`.
 
 ## Documentation
 

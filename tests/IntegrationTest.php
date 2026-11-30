@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace McpStat\Tests;
 
+use LogicException;
 use Mcp\Event\ErrorEvent;
 use Mcp\Event\RequestEvent;
 use Mcp\Event\ResponseEvent;
@@ -12,6 +13,7 @@ use Mcp\Schema\JsonRpc\Error;
 use Mcp\Schema\JsonRpc\Response as McpResponse;
 use Mcp\Schema\Request\CallToolRequest;
 use Mcp\Schema\Result\CallToolResult;
+use Mcp\Server;
 use Mcp\Server\Session\SessionInterface;
 use McpStat\Client;
 use McpStat\Config;
@@ -19,7 +21,7 @@ use McpStat\EventValidator;
 use McpStat\FlushResult;
 use McpStat\Integration\McpSdk\McpStatEventDispatcher;
 use McpStat\Integration\McpSdk\McpStatHttpMiddleware;
-use McpStat\Integration\Yii2\YiiAfterResponse;
+use McpStat\McpStat;
 use McpStat\Transport\TransportInterface;
 use Nyholm\Psr7\Response as PsrResponse;
 use Nyholm\Psr7\ServerRequest;
@@ -28,17 +30,142 @@ use Psr\EventDispatcher\EventDispatcherInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Server\RequestHandlerInterface;
+use ReflectionProperty;
 use RuntimeException;
 use Symfony\Component\Uid\Uuid;
-use yii\web\Response;
 
 final class IntegrationTest extends TestCase
 {
+    public function testTrackPreservesDelegateAndDoesNotRegisterTwice(): void
+    {
+        $client = new Client(new Config(str_repeat('k', 32)));
+        $delegate = $this->createMock(EventDispatcherInterface::class);
+        $event = new \stdClass();
+        $delegate->expects(self::once())->method('dispatch')->with($event)->willReturn($event);
+        $builder = Server::builder()->setEventDispatcher($delegate);
+
+        self::assertSame($builder, McpStat::track($builder, $client));
+        $property = new ReflectionProperty($builder, 'eventDispatcher');
+        $dispatcher = $property->getValue($builder);
+        self::assertSame($builder, McpStat::track($builder, $client));
+        self::assertSame($dispatcher, $property->getValue($builder));
+        self::assertSame($event, $dispatcher->dispatch($event));
+
+        $this->expectException(LogicException::class);
+        McpStat::track($builder, new Client(new Config(str_repeat('k', 32))));
+    }
+
+    public function testTrackRejectsReplacingTheDispatcherOrCloningTrackedBuilder(): void
+    {
+        $client = new Client(new Config(str_repeat('k', 32)));
+        $builder = McpStat::track(Server::builder(), $client);
+        $builders = [clone $builder, $builder->setEventDispatcher(
+            $this->createMock(EventDispatcherInterface::class),
+        )];
+        foreach ($builders as $changed) {
+            $property = new ReflectionProperty($changed, 'eventDispatcher');
+            $dispatcher = $property->getValue($changed);
+            try {
+                McpStat::track($changed, $client);
+                self::fail('Changed registration must be rejected.');
+            } catch (LogicException) {
+                self::assertSame($dispatcher, $property->getValue($changed));
+            }
+        }
+    }
+
+    public function testDelegateExceptionsAreNotSuppressedByTelemetry(): void
+    {
+        $client = new Client(new Config(str_repeat('k', 32)));
+        $error = new RuntimeException('Application dispatcher failure');
+        $delegate = $this->createMock(EventDispatcherInterface::class);
+        $delegate->method('dispatch')->willThrowException($error);
+        $dispatcher = new McpStatEventDispatcher($client, $delegate);
+
+        $this->expectExceptionObject($error);
+        $dispatcher->dispatch(new \stdClass());
+    }
+
+    public function testArgumentsAreNotCapturedByDefault(): void
+    {
+        $sender = new class () implements TransportInterface {
+            public array $batch = [];
+
+            public function send(Config $config, string $payload, int $event_count): FlushResult
+            {
+                $this->batch = json_decode($payload, true, 16, JSON_THROW_ON_ERROR);
+                return new FlushResult($event_count, 0, 'accepted');
+            }
+        };
+        $client = new Client(new Config(str_repeat('k', 32)), $sender);
+        $builder = McpStat::track(Server::builder(), $client);
+        $dispatcher = (new ReflectionProperty($builder, 'eventDispatcher'))->getValue($builder);
+        $session = $this->createMock(SessionInterface::class);
+        $session->method('getId')->willReturn(Uuid::fromString('4af32c60-cf20-4d32-a486-7b67db9cb928'));
+        $request = new CallToolRequest('search', [
+            'query' => 'private search contents',
+        ]);
+        $dispatcher->dispatch(new RequestEvent($request, $session));
+        $dispatcher->dispatch(new ResponseEvent(new McpResponse(1, new CallToolResult([])), $request, $session));
+
+        self::assertSame(1, $client->flush()->accepted);
+        self::assertArrayNotHasKey('input_arguments', $sender->batch['events'][0]);
+        self::assertArrayNotHasKey('transport', $sender->batch['events'][0]);
+        self::assertStringNotContainsString('private search contents', json_encode($sender->batch));
+    }
+
+    public function testTrackForwardsCaptureMetadataAndResultCounter(): void
+    {
+        $sender = new class () implements TransportInterface {
+            public array $batch = [];
+
+            public function send(Config $config, string $payload, int $event_count): FlushResult
+            {
+                $this->batch = json_decode($payload, true, 16, JSON_THROW_ON_ERROR);
+                return new FlushResult($event_count, 0, 'accepted');
+            }
+        };
+        $client = new Client(new Config(str_repeat('k', 32)), $sender);
+        $builder = Server::builder();
+        McpStat::track($builder, $client, metadata: [
+            'transport' => 'stdio',
+            'mcp_user_id' => 'opaque-user',
+        ], result_counter: static function (string $tool, CallToolResult $result): ?int {
+            return $tool === 'search' ? count($result->structuredContent['items']) : null;
+        }, capture_arguments: true);
+        $property = new ReflectionProperty($builder, 'eventDispatcher');
+        $dispatcher = $property->getValue($builder);
+        $session = $this->createMock(SessionInterface::class);
+        $session->method('getId')->willReturn(Uuid::fromString('4af32c60-cf20-4d32-a486-7b67db9cb928'));
+        $request = new CallToolRequest('search', [
+            'apiKey' => 'private-token',
+        ]);
+        $dispatcher->dispatch(new RequestEvent($request, $session));
+        $result = new CallToolResult([], structuredContent: [
+            'items' => [1, 2],
+        ]);
+        $dispatcher->dispatch(new ResponseEvent(new McpResponse(1, $result), $request, $session));
+
+        self::assertSame(1, $client->flush()->accepted);
+        $event = $sender->batch['events'][0];
+        self::assertSame('stdio', $event['transport']);
+        self::assertSame('opaque-user', $event['mcp_user_id']);
+        self::assertSame(2, $event['result_count']);
+        self::assertSame('[REDACTED]', json_decode($event['input_arguments'], true)['apiKey']);
+        self::assertSame('private-token', $request->arguments['apiKey']);
+
+        $replacement = $this->createMock(EventDispatcherInterface::class);
+        $builder->setEventDispatcher($replacement);
+        try {
+            McpStat::track($builder, $client);
+            self::fail('Replaced dispatcher must be detected.');
+        } catch (LogicException) {
+            self::assertSame($replacement, $property->getValue($builder));
+        }
+    }
+
     public function testNativeMcpEventsKeepResponsesAndErrorsUnchanged(): void
     {
-        if (!class_exists(RequestEvent::class)) {
-            self::markTestSkipped('Set MCPSTAT_SDK_TEST_AUTOLOAD to an installed mcp/sdk autoloader.');
-        }
         $transport = new class () implements TransportInterface {
             public array $batch = [];
 
@@ -61,7 +188,7 @@ final class IntegrationTest extends TestCase
         $dispatcher = new McpStatEventDispatcher($client, $delegate, [
             'mcp_user_id' => 'opaque-user',
             'mcp_protocol_version' => '2025-06-18',
-        ]);
+        ], capture_arguments: true);
         $session = $this->createMock(SessionInterface::class);
         $session->method('getId')->willReturn(Uuid::fromString('4af32c60-cf20-4d32-a486-7b67db9cb928'));
         $session->method('get')->willReturnMap([
@@ -106,6 +233,7 @@ final class IntegrationTest extends TestCase
             'query' => 'Yii2',
             'secret' => '[REDACTED]',
         ], json_decode($transport->batch['events'][0]['input_arguments'], true));
+        self::assertSame('do not export', $request->arguments['secret']);
         self::assertSame(1, $transport->batch['events'][0]['content_count']);
         self::assertArrayNotHasKey('result_count', $transport->batch['events'][0]);
         self::assertStringNotContainsString('do not export', json_encode($transport->batch));
@@ -116,9 +244,6 @@ final class IntegrationTest extends TestCase
 
     public function testToolResultCountsAndBoundedArguments(): void
     {
-        if (!class_exists(RequestEvent::class)) {
-            self::markTestSkipped('Set MCPSTAT_SDK_TEST_AUTOLOAD to an installed mcp/sdk autoloader.');
-        }
         $transport = new class () implements TransportInterface {
             public array $batch = [];
 
@@ -136,26 +261,37 @@ final class IntegrationTest extends TestCase
             [new CallToolResult([new TextContent('{}')]), null, 1],
             [new CallToolResult([]), 0, 0],
             [new CallToolResult([new TextContent('[{"id":1},{"id":2}]')]), 2, 1],
-            [new CallToolResult([], structuredContent: [['id' => 1]]), 1, 0],
+            [new CallToolResult([], structuredContent: [
+                [
+                    'id' => 1,
+                ],
+            ]), 1, 0],
             [new CallToolResult([new TextContent('{"items":[]}')]), null, 1],
             [new CallToolResult([new TextContent('{}')]), null, 1],
             [new CallToolResult([new TextContent('arbitrary text')]), null, 1],
             [new CallToolResult([]), 0, 0],
         ];
-        $dispatcher = new McpStatEventDispatcher($client);
+        $dispatcher = new McpStatEventDispatcher($client, capture_arguments: true);
         foreach ($results as [$result]) {
             $request = new CallToolRequest('search', [
                 'query' => 'Yii2',
                 'options' => (object) [
                     'accessToken' => 'private-access',
-                    'filters' => [['api_key' => 'private-key', 'city' => 'Moscow']],
+                    'filters' => [
+                        [
+                            'api_key' => 'private-key',
+                            'city' => 'Moscow',
+                        ],
+                    ],
                 ],
             ]);
             $dispatcher->dispatch(new RequestEvent($request, $session));
             $response = new ResponseEvent(new McpResponse(1, $result), $request, $session);
             self::assertSame($response, $dispatcher->dispatch($response));
         }
-        $large = new CallToolRequest('large', ['query' => str_repeat('x', 17000)]);
+        $large = new CallToolRequest('large', [
+            'query' => str_repeat('x', 17000),
+        ]);
         $dispatcher->dispatch(new RequestEvent($large, $session));
         $dispatcher->dispatch(new ResponseEvent(new McpResponse(1, new CallToolResult([])), $large, $session));
         $callback = new McpStatEventDispatcher($client, result_counter: static function ($tool, $result): int {
@@ -166,7 +302,16 @@ final class IntegrationTest extends TestCase
         });
         foreach (['custom-count', 'broken-counter'] as $tool) {
             $request = new CallToolRequest($tool, []);
-            $result = new CallToolResult([], structuredContent: ['items' => [['id' => 1], ['id' => 2]]]);
+            $result = new CallToolResult([], structuredContent: [
+                'items' => [
+                    [
+                        'id' => 1,
+                    ],
+                    [
+                        'id' => 2,
+                    ],
+                ],
+            ]);
             $callback->dispatch(new RequestEvent($request, $session));
             $callback->dispatch(new ResponseEvent(new McpResponse(1, $result), $request, $session));
         }
@@ -190,9 +335,6 @@ final class IntegrationTest extends TestCase
 
     public function testHttpEventsAreSeparateAndExceptionsKeepTheirSemantics(): void
     {
-        if (!class_exists(ServerRequest::class)) {
-            self::markTestSkipped('Set MCPSTAT_SDK_TEST_AUTOLOAD to an installed PSR-7 autoloader.');
-        }
         $sender = new class () implements TransportInterface {
             public array $batch = [];
 
@@ -218,7 +360,11 @@ final class IntegrationTest extends TestCase
                 return $this->response;
             }
         };
-        foreach (['GET' => 200, 'DELETE' => 404, 'POST' => 200] as $method => $status) {
+        foreach ([
+            'GET' => 200,
+            'DELETE' => 404,
+            'POST' => 200,
+        ] as $method => $status) {
             $handler->response = new PsrResponse($status);
             $request = new ServerRequest($method, 'https://example.test/mcp', [
                 'Mcp-Session-Id' => 'private-session',
@@ -277,32 +423,4 @@ final class IntegrationTest extends TestCase
         self::assertStringNotContainsString('private-', json_encode($sender->batch));
     }
 
-    public function testYiiCliDoesNotSendAndRegistersOnlyOnce(): void
-    {
-        if (!class_exists(Response::class)) {
-            self::markTestSkipped('Install Yii2 or set MCPSTAT_SDK_TEST_AUTOLOAD.');
-        }
-        $transport = $this->createMock(TransportInterface::class);
-        $transport->expects(self::never())->method('send');
-        $client = new Client(new Config(str_repeat('k', 32)), $transport);
-        $client->startToolCall('search')->success();
-        $response = new Response([
-            'charset' => 'UTF-8',
-        ]);
-        $calls = 0;
-        $diagnostics = static function (FlushResult $result, array $stats) use (&$calls): void {
-            $calls++;
-            TestCase::assertSame('after_response_unavailable', $result->reason);
-            TestCase::assertSame(0, $stats['queued']);
-            throw new RuntimeException('Broken logger');
-        };
-        YiiAfterResponse::register($response, $client, $diagnostics);
-        YiiAfterResponse::register($response, $client, $diagnostics);
-        ob_start();
-        $response->trigger(Response::EVENT_AFTER_SEND);
-        $response->trigger(Response::EVENT_AFTER_SEND);
-        self::assertSame('', ob_get_clean());
-        self::assertSame(1, $calls);
-        self::assertSame(1, $client->getStats()['dropped']['after_response_unavailable']);
-    }
 }

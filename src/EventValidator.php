@@ -7,7 +7,7 @@ namespace McpStat;
 use DateTimeImmutable;
 use DateTimeZone;
 
-/** Локальная проверка контракта Metrix schema_version=1 до помещения события в буфер. */
+/** Локальная проверка контракта Metrix schema_version=2 до помещения события в буфер. */
 final class EventValidator
 {
     public const STRING_LIMITS = [

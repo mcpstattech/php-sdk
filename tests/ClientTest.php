@@ -14,7 +14,6 @@ use McpStat\EventValidator;
 use McpStat\FlushResult;
 use McpStat\OutcomeReason;
 use McpStat\Transport\TransportInterface;
-use metrix\forms\EventBatchForm;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 
@@ -42,18 +41,12 @@ final class ClientTest extends TestCase
         self::assertSame('empty', $client->flush()->reason);
         self::assertArrayNotHasKey('server_id', $transport->batch);
         self::assertSame(2, $transport->batch['schema_version']);
-        self::assertSame(2, $transport->batch['schema_version']);
+        self::assertSame(Client::VERSION, $transport->batch['sender_version']);
         $events = $transport->batch['events'];
         self::assertCount(3, array_unique(array_column($events, 'event_id')));
         foreach ($events as $event) {
             self::assertTrue(EventValidator::validate($event));
             self::assertSame('test', $event['environment']);
-            if (class_exists('metrix\\forms\\EventBatchForm')) {
-                $form = new EventBatchForm([
-                    'payload' => $transport->batch,
-                ]);
-                self::assertTrue($form->validate(), json_encode($form->errors));
-            }
         }
         self::assertSame('success', $events[0]['outcome']);
         self::assertIsInt($events[0]['duration_ms']);
@@ -62,7 +55,49 @@ final class ClientTest extends TestCase
         self::assertArrayNotHasKey('api_key', $transport->batch);
     }
 
-    public function testToolArgumentsAndCountsHaveTheSameContractAsMetrix(): void
+    public function testManualObservationsKeepCountsAndHttpOutcomes(): void
+    {
+        $transport = new class () implements TransportInterface {
+            public array $batch = [];
+
+            public function send(Config $config, string $payload, int $event_count): FlushResult
+            {
+                $this->batch = json_decode($payload, true, 16, JSON_THROW_ON_ERROR);
+                return new FlushResult($event_count, 0, 'accepted');
+            }
+        };
+        $client = new Client(new Config(str_repeat('k', 32)), $transport);
+        $client->startToolCall('search', [
+            'transport' => 'stdio',
+            'input_arguments' => '{"query":"public"}',
+        ])->success(result_count: 0, content_count: 1);
+        $client->startHttpRequest('GET')->httpResponse(200);
+        $client->startHttpRequest('DELETE')->httpResponse(403);
+        $client->startHttpRequest('GET')->unknown(OutcomeReason::CONNECTION_LOST);
+        $client->startHttpRequest('POST')->httpResponse(200);
+
+        self::assertSame(4, $client->flush()->accepted);
+        self::assertSame(1, $client->getStats()['dropped']['invalid_event']);
+        $events = $transport->batch['events'];
+        foreach ($events as $event) {
+            self::assertTrue(EventValidator::validate($event));
+        }
+        self::assertSame(0, $events[0]['result_count']);
+        self::assertSame(1, $events[0]['content_count']);
+        self::assertSame('{"query":"public"}', $events[0]['input_arguments']);
+        self::assertSame('stdio', $events[0]['transport']);
+        self::assertSame('http_request', $events[1]['event_type']);
+        self::assertSame('success', $events[1]['outcome']);
+        self::assertSame(200, $events[1]['http_status_code']);
+        self::assertSame('error', $events[2]['outcome']);
+        self::assertSame('http_error', $events[2]['error_category']);
+        self::assertSame(403, $events[2]['http_status_code']);
+        self::assertSame('unknown', $events[3]['outcome']);
+        self::assertArrayNotHasKey('duration_ms', $events[3]);
+        self::assertArrayNotHasKey('http_status_code', $events[3]);
+    }
+
+    public function testToolArgumentsAndCountsAreValidated(): void
     {
         $event = [
             'event_id' => '550e8400-e29b-41d4-a716-446655440000',
@@ -73,7 +108,7 @@ final class ClientTest extends TestCase
         ];
         $cases = [
             [true, ['input_arguments' => '{}', 'result_count' => 0, 'content_count' => 1]],
-            [true, ['input_arguments' => '{"query":"Yii2"}', 'result_count' => 12]],
+            [true, ['input_arguments' => '{"query":"search"}', 'result_count' => 12]],
             [true, ['input_arguments' => '{"query":"' . str_repeat('x', 16372) . '"}']],
             [false, ['input_arguments' => '{"query":"' . str_repeat('x', 16373) . '"}']],
             [false, ['input_arguments' => null]],
@@ -90,13 +125,6 @@ final class ClientTest extends TestCase
         foreach ($cases as [$valid, $changes]) {
             $copy = array_replace($event, $changes);
             self::assertSame($valid, EventValidator::validate($copy), json_encode($changes));
-            if (class_exists(EventBatchForm::class)) {
-                $form = new EventBatchForm(['payload' => [
-                    'schema_version' => 2,
-                    'events' => [$copy],
-                ]]);
-                self::assertSame($valid, $form->validate(), json_encode($form->errors));
-            }
         }
     }
 
@@ -155,6 +183,105 @@ final class ClientTest extends TestCase
         self::assertSame([
             'transport_error' => 1,
         ], $client->getStats()['dropped']);
+    }
+
+    public function testInvalidTransportCountsAreDroppedWithoutResending(): void
+    {
+        foreach ([
+            new FlushResult(-1, 2, 'accepted'),
+            new FlushResult(2, -1, 'accepted'),
+            new FlushResult(0, 0, 'accepted'),
+            new FlushResult(2, 0, 'accepted'),
+        ] as $invalid) {
+            $transport = new class ($invalid) implements TransportInterface {
+                public int $calls = 0;
+
+                public function __construct(private readonly FlushResult $result)
+                {
+                }
+
+                public function send(Config $config, string $payload, int $event_count): FlushResult
+                {
+                    $this->calls++;
+                    return $this->result;
+                }
+            };
+            $client = new Client(new Config(str_repeat('k', 32)), $transport);
+            $client->startToolCall('search')->success();
+            self::assertSame(0, $transport->calls);
+
+            $result = $client->flush();
+            self::assertSame('invalid_transport_result', $result->reason);
+            self::assertSame(0, $result->accepted);
+            self::assertSame(1, $result->dropped);
+            self::assertSame(0, $client->getStats()['queued_bytes']);
+            self::assertSame(1, $client->getStats()['dropped']['invalid_transport_result']);
+            self::assertSame('empty', $client->flush()->reason);
+            self::assertSame(1, $transport->calls);
+        }
+    }
+
+    public function testEventsRecordedDuringDeliveryWaitForTheNextFlush(): void
+    {
+        $transport = new class () implements TransportInterface {
+            public Client $client;
+            public array $batches = [];
+
+            public function send(Config $config, string $payload, int $event_count): FlushResult
+            {
+                $this->batches[] = json_decode($payload, true, 16, JSON_THROW_ON_ERROR);
+                if (count($this->batches) === 1) {
+                    $this->client->startToolCall('next')->success();
+                }
+                return new FlushResult($event_count, 0, 'accepted');
+            }
+        };
+        $client = new Client(new Config(str_repeat('k', 32)), $transport);
+        $transport->client = $client;
+        $client->startToolCall('first')->success();
+
+        self::assertSame(1, $client->flush()->accepted);
+        self::assertSame(1, $client->getStats()['queued']);
+        self::assertSame('first', $transport->batches[0]['events'][0]['tool_name']);
+        self::assertSame(1, $client->flush()->accepted);
+        self::assertSame('next', $transport->batches[1]['events'][0]['tool_name']);
+        self::assertSame(2, $client->getStats()['accepted']);
+        self::assertSame('empty', $client->flush()->reason);
+    }
+
+    public function testSerializedByteLimitAndDiscardAllowFurtherObservations(): void
+    {
+        $transport = new class () implements TransportInterface {
+            public array $payloads = [];
+
+            public function send(Config $config, string $payload, int $event_count): FlushResult
+            {
+                $this->payloads[] = $payload;
+                return new FlushResult($event_count, 0, 'accepted');
+            }
+        };
+        $client = new Client(new Config(str_repeat('k', 32), max_buffer_bytes: 1024), $transport);
+        $client->startToolCall(str_repeat('я', 256))->success();
+        $client->startToolCall(str_repeat('ю', 256))->success();
+        $client->startToolCall('unfinished');
+        $bytes = $client->getStats()['queued_bytes'];
+
+        self::assertSame(1, $client->getStats()['queued']);
+        self::assertSame(1, $client->getStats()['dropped']['buffer_full']);
+        self::assertSame(1, $client->flush()->accepted);
+        self::assertSame($bytes, strlen($transport->payloads[0]));
+        self::assertLessThanOrEqual(1024, $bytes);
+
+        $client->startToolCall('discarded')->success();
+        self::assertSame(1, $client->discard('after_response_unavailable')->dropped);
+        self::assertSame(0, $client->getStats()['queued']);
+        self::assertSame(0, $client->getStats()['queued_bytes']);
+        self::assertSame('empty', $client->flush()->reason);
+        self::assertCount(1, $transport->payloads);
+
+        $client->startToolCall('after-discard')->success();
+        self::assertSame(1, $client->flush()->accepted);
+        self::assertCount(2, $transport->payloads);
     }
 
     public function testInvalidEventCombinationsAreRejected(): void

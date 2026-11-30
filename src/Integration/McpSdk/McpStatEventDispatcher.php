@@ -30,6 +30,7 @@ final class McpStatEventDispatcher implements EventDispatcherInterface
         private readonly ?EventDispatcherInterface $delegate = null,
         private readonly array $metadata = [],
         private readonly ?Closure $result_counter = null,
+        private readonly bool $capture_arguments = false,
     ) {
         $this->pending = new WeakMap();
     }
@@ -49,7 +50,6 @@ final class McpStatEventDispatcher implements EventDispatcherInterface
             if ($event instanceof RequestEvent) {
                 if (!isset($this->pending[$request])) {
                     $metadata = [
-                        'transport' => 'streamable_http',
                         'session_id' => hash('sha256', (string) $event->getSession()->getId()),
                     ];
                     foreach ([
@@ -62,14 +62,16 @@ final class McpStatEventDispatcher implements EventDispatcherInterface
                             $metadata[$field] = $value;
                         }
                     }
-                    try {
-                        $arguments = $this->sanitizeArguments($request->arguments);
-                        $json = json_encode((object) $arguments, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
-                        if (strlen($json) <= 16384) {
-                            $metadata['input_arguments'] = $json;
+                    if ($this->capture_arguments) {
+                        try {
+                            $arguments = $this->sanitizeArguments($request->arguments);
+                            $json = json_encode((object) $arguments, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+                            if (strlen($json) <= 16384) {
+                                $metadata['input_arguments'] = $json;
+                            }
+                        } catch (Throwable) {
+                            // Ошибка сериализации аргументов не должна терять сам факт вызова.
                         }
-                    } catch (Throwable) {
-                        // Ошибка сериализации аргументов не должна терять сам факт вызова.
                     }
                     $this->pending[$request] = $this->client->startToolCall(
                         $request->name,

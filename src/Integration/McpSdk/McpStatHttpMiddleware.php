@@ -28,9 +28,9 @@ final class McpStatHttpMiddleware implements MiddlewareInterface
 
         $call = null;
         try {
-            $metadata = $this->metadata + [
+            $metadata = [
                 'transport' => 'streamable_http',
-            ];
+            ] + $this->metadata;
             $session_id = $request->getHeaderLine('Mcp-Session-Id');
             if ($session_id !== '') {
                 $metadata['session_id'] = hash('sha256', $session_id);

@@ -12,7 +12,7 @@ use Throwable;
 
 final class Client
 {
-    public const VERSION = '0.3.0';
+    public const VERSION = '0.4.0';
 
     private array $events = [];
     private array $event_ids = [];
@@ -80,6 +80,7 @@ final class Client
         }
     }
 
+    /** Отправляет текущий буфер один раз; новые события во время отправки остаются до следующего flush(). */
     public function flush(): FlushResult
     {
         if ($this->flushing) {

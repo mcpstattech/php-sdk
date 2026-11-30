@@ -9,6 +9,25 @@ permissions:
   contents: read
 
 jobs:
+  core:
+    name: Core without MCP dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.1'
+          extensions: curl, mbstring
+          coverage: none
+          tools: composer:v2
+      - name: Install without dev dependencies
+        run: composer install --no-dev --no-interaction --prefer-dist --no-progress
+      - name: Check standalone core
+        run: php tests/core_smoke.php
+
   tests:
     name: PHP ${{ matrix.php }}
     runs-on: ubuntu-24.04

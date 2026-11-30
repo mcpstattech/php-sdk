@@ -10,7 +10,7 @@ final class CallObservation
 {
     private bool $finished = false;
 
-    /** @internal Создаётся через Client::startToolCall(). */
+    /** @internal Создаётся через Client::startToolCall() или Client::startHttpRequest(). */
     public function __construct(
         private readonly Client $client,
         private ?array $event,

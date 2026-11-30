@@ -1,10 +1,9 @@
 # MCPStat PHP SDK
 
-Collect MCP call telemetry, input arguments, and result counts, and send them to **Metrix** after responding to the client.
-The `mcpstat/php-sdk` Composer package is independent of application and Metrix receiver files.
+Standalone PHP library for collecting MCP telemetry and sending it to **Metrix**.
+One package contains an independent core and optional official MCP SDK integration.
+McpStat::track() connects automatic observation; the application decides when to send events.
 Source: [mcpstattech/php-sdk](https://github.com/mcpstattech/php-sdk).
-Version 0.3 observes synchronous `tools/call` requests and separate HTTP GET/DELETE requests in Yii2/PHP-FPM.
-There is no separate sender process or disk queue.
 
 ## Installation
 
@@ -15,7 +14,8 @@ composer require mcpstat/php-sdk
 ```
 
 Composer selects a stable version; no custom `repositories` configuration is required.
-To restrict updates to the 0.3 series, use `composer require mcpstat/php-sdk:^0.3`.
+This checkout prepares **0.4.0**, which is not published yet. Stable installation will not include
+these changes until a release tag is published. See [CHANGELOG](../../CHANGELOG.md) for migration from 0.3.
 
 For local development, you can use a sibling `mcpstat-sdk/php-sdk` directory as a path repository.
 The path is relative to the consuming application's `composer.json`:
@@ -40,189 +40,238 @@ The path is relative to the consuming application's `composer.json`:
 The package does not configure application integration automatically.
 Changing the installation source preserves the `McpStat` namespace and package interfaces.
 
-## Requirements
+## Requirements and integration
 
-PHP 8.1+, ext-curl, and ext-mbstring are required. The core has no third-party PHP package dependencies.
-Adapters use `mcp/sdk`, PSR-14, and Yii2 already installed in the application.
-The MCP adapter has been tested against `mcp/sdk` revision
-`a6f415578fa789783d010274d11c922e97659a8a`, which includes
-`Mcp\Event\RequestEvent`, `ResponseEvent`, `ErrorEvent`, and `Builder::setEventDispatcher()`.
-An older version providing only `ReferenceHandlerInterface` is insufficient; the SDK does not patch vendor code.
-Pin `mcp/sdk` in the application's lock file and run integration tests when upgrading it.
-
-## Integrating with a Yii2/PHP-FPM MCP server
-
-1. Copy [`examples/yii2-config.php`](../../examples/yii2-config.php) to a tracked application
-   `config/mcpstat.php` file accessible as `@app/config/mcpstat.php`.
-2. Pass `MCPSTAT_COUNTER_KEY` to PHP-FPM.
-   Optional variables: `MCPSTAT_ENDPOINT`, `MCPSTAT_ENVIRONMENT`, and `MCPSTAT_SERVER_VERSION`.
-3. Keep existing handlers, security middleware, and tool registrations when configuring `Mcp\Server\Builder`.
-4. After registering tools and before calling `$builder->build()`, add:
+PHP 8.1+, ext-curl, and ext-mbstring. There are no third-party PHP runtime dependencies.
+Examples: [basic observation](../../examples/basic.php), [PHP-FPM](../../examples/php-fpm.php),
+[CLI/worker](../../examples/worker.php), and [MCP server with track()](../../examples/mcp-server.php).
+They use synthetic results; running them with a real key
+sends events to Metrix.
 
 ```php
 use McpStat\Client;
 use McpStat\Config;
-use McpStat\Integration\McpSdk\McpStatEventDispatcher;
-use McpStat\Integration\McpSdk\McpStatHttpMiddleware;
-use McpStat\Integration\Yii2\YiiAfterResponse;
+use McpStat\ErrorCategory;
 
-$client = new Client(new Config(...require Yii::getAlias('@app/config/mcpstat.php')));
-YiiAfterResponse::register(Yii::$app->response, $client);
-$builder->setEventDispatcher(new McpStatEventDispatcher($client));
-
-return $builder->build();
-```
-
-See [`examples/mcp-studio.php`](../../examples/mcp-studio.php) for a complete example with safe handling
-of invalid configuration and local diagnostics. `Config` validates settings and may throw during initialization;
-the example disables telemetry in that case while keeping MCP operational.
-For a local HTTP endpoint, explicitly set `allow_http => true`; only HTTPS is allowed by default.
-
-If the application already uses a PSR-14 dispatcher, pass it as the second argument to
-`new McpStatEventDispatcher($client, $existingDispatcher)`. Its events and exceptions retain their existing behavior.
-Do not call `setEventDispatcher()` again after connecting the SDK.
-
-Each `Client` serves one HTTP request and one counter key. Registering the same Client on the same Response
-again adds nothing; registering another Client on that Response is a configuration error.
-Global static Clients and buffers shared across requests are not used.
-
-## Observed events
-
-The adapter uses native MCP events without changing application tools, arguments, responses, or access checks.
-Client name and version come from the MCP session if they satisfy the Metrix contract;
-the protocol version comes from the session or explicitly supplied request metadata.
-Invalid optional session values are omitted.
-`session_id` is the SHA-256 hash of the MCP session identifier; the original identifier is never sent.
-After authentication, the application supplies a stable `mcp_user_id` through the third `metadata` argument
-of `McpStatEventDispatcher`. Use an opaque ID or an HMAC of the account ID with a persistent server secret.
-Access tokens, IP addresses, email addresses, names, and chat IDs are unsuitable for this field.
-Different sessions with the same ID identify one user within the server.
-A missing ID means an unknown user, rather than a new unique person.
-Unknown tools and input JSON Schema errors that reach `CallToolRequest` are also observed.
-HTTP authorization failures before MCP execution, JSON parsing errors, and completion of suspended Fibers
-(sampling/elicitation) are not covered in this version. The adapter does not claim support for stdio or long-running workers.
-
-| Response | outcome | Additional fields |
-|---|---|---|
-| `CallToolResult`, `isError=false` | `success` | Duration |
-| `CallToolResult`, `isError=true` | `error` | `error_category=tool_error` |
-| JSON-RPC Error | `error` | `error_category=jsonrpc_error`, numeric code |
-| Unsupported result type | `unknown` | `outcome_reason=other`, no duration |
-
-A batch tool is one MCP call. `success` does not mean that every business item in the batch succeeded.
-The buffer contains JSON of allowed fields, including input arguments after masking.
-`Request`, `Response`, and `Throwable` objects, result contents, headers, and error messages are not exported.
-
-## Input arguments and result counts
-
-SDK 0.3 automatically sends `input_arguments`: a JSON object encoded as a string, up to 16 KiB.
-Fields whose names contain password, passwd, secret, token, authorization, cookie, api_key,
-private_key, or credential are replaced with `[REDACTED]` at any depth. Matching is case-insensitive
-and includes camelCase names such as apiKey. Metrix repeats masking for external senders.
-Search query text is retained: masking by field name cannot detect secrets inside arbitrary text.
-The sender is responsible for ensuring that argument contents may be collected.
-Arguments that are too large, too deeply nested, or not serializable are omitted entirely;
-the call event is still collected. Original tool arguments are not modified.
-
-For a successful `CallToolResult`, the SDK sends:
-
-- `content_count`: the number of MCP `content` blocks.
-- `result_count`: the number of records in an explicit JSON list in `structuredContent`, or in a single text block
-  when structuredContent is absent. A completely empty response without structuredContent has a count of 0.
-
-For example, `content=[{text: "[]"}]` produces content_count=1 and result_count=0.
-Arbitrary text, a JSON object, or multiple blocks do not establish a record count:
-result_count is omitted. Errors and unknown outcomes do not receive successful result counts.
-An object `{}` is not an empty list. For paginated results, the count covers the current response, not the total.
-
-For a domain-specific wrapper such as `{"items":[...]}`, pass a counter as the fourth dispatcher argument:
-
-```php
-$builder->setEventDispatcher(new McpStatEventDispatcher(
-    $client,
-    metadata: $metadata,
-    result_counter: static function (string $tool, \Mcp\Schema\Result\CallToolResult $result): ?int {
-        if ($tool !== 'search') {
-            return null;
-        }
-        $items = $result->structuredContent['items'] ?? null;
-        return is_array($items) && array_is_list($items) ? count($items) : null;
-    },
+$client = new Client(new Config(
+    api_key: (string) getenv('MCPSTAT_COUNTER_KEY'),
+    environment: 'production',
 ));
-```
 
-An existing dispatcher can still be supplied as the second argument. The counter returns a non-negative integer
-or null; a counter failure neither loses the event nor changes the tool response.
-For manual observation, use `$client->startToolCall('search', ['input_arguments' => '{"query":"Yii2"}'])`
-and `$call->success(result_count: 0, content_count: 1)`. Manual senders must mask arguments before passing them to the SDK.
-Zero and a missing count remain distinct, including for older events.
-
-## GET and DELETE
-
-Add `McpStatHttpMiddleware($client, $metadata)` first in the existing `StreamableHttpTransport`
-middleware stack, preserving security middleware. Use the same `Client` as the dispatcher.
-It observes only GET/DELETE, returns the original PSR-7 response, and does not suppress transport exceptions.
-Exported fields include `event_type=http_request`, `http_method`, `http_status_code`, `outcome`, `duration_ms`,
-the session ID hash, and explicitly supplied user metadata. HTTP statuses 400–599 indicate an error;
-an exception without a response produces `unknown` without duration or status.
-Duration measures time until a PSR-7 response is returned, rather than the full lifetime of an SSE stream.
-A client without a reliable link to the handshake remains unknown.
-POST is observed by the dispatcher as a tool call; it does not generate a second HTTP event.
-
-For `mcp/sdk` versions that do not persist `protocol_version`, pass current HTTP request metadata to the dispatcher:
-set `mcp_protocol_version` from `Mcp-Protocol-Version`; without the header, the transport uses `2025-03-26`.
-Filter invalid values with `EventValidator::validString()`.
-These values must not come from tool arguments. Example:
-
-```php
-$metadata = [
-    'mcp_protocol_version' => $protocol_version,
-    'mcp_user_id' => $opaque_authenticated_user_id,
-];
-$builder->setEventDispatcher(new McpStatEventDispatcher($client, metadata: $metadata));
-$middleware = [new McpStatHttpMiddleware($client, $metadata), ...$existing_security_middleware];
-```
-
-The Metrix receiver must support `schema_version = 2`, input arguments, result counts, and `http_request` events.
-Before connecting the SDK, the receiver administrator must update Metrix and apply its migrations
-through the normal deployment process. Older events remain `tool_call`.
-An older receiver rejects the new fields; the SDK does not update the receiver or apply migrations.
-
-## Manual observation
-
-```php
 $call = $client->startToolCall('search', [
     'transport' => 'streamable_http',
 ]);
 
-// The application executes the tool.
-$call->success();
-// Or $call->error(ErrorCategory::TOOL_ERROR);
-// Or $call->unknown(OutcomeReason::CANCELLED);
+try {
+    $items = search($arguments); // The application's existing handler.
+    $call->success(result_count: count($items));
+} catch (Throwable $error) {
+    $call->error(ErrorCategory::EXECUTION_ERROR);
+    throw $error;
+}
+
+// At the application's chosen delivery point, separately from the handler:
+$result = $client->flush();
 ```
 
-A UUID v4 is generated when observation starts. UTC timestamps have millisecond precision; duration uses `hrtime()`.
-Completing the same observation again does nothing. `unknown` does not include `duration_ms`.
-`Client::record(array $event)` accepts a complete `schema_version = 2` event without envelope fields.
-Manual metadata uses the same strict field allowlist as Metrix.
+`Config` validates the key, endpoint, metadata, and limits; invalid configuration throws an exception.
+The default endpoint is `https://metrix.mcpstat.com/v1/events`; explicitly set `allow_http: true`
+for local HTTP. Keep keys in the environment and required settings in tracked configuration.
+Use one Client per counter key and bounded batch of events. In long-running processes, call `flush()`
+between jobs or batches. The SDK registers no global shutdown handlers and does not manage application responses.
 
-## After-response delivery
+## MCP integration with track()
 
-`YiiAfterResponse` registers one `Response::EVENT_AFTER_SEND` handler. When the buffer is non-empty,
-it sets `ignore_user_abort(true)`, checks for PHP-FPM, calls `fastcgi_finish_request()`,
-and executes `flush()` only after FastCGI has finished successfully.
-The SDK does not call `Response::send()` again, emit output, or let exceptions escape this handler,
-including exceptions from diagnostic callbacks. If FastCGI is unavailable, events are discarded
-with reason `after_response_unavailable`; there is no synchronous fallback.
+Install `mcp/sdk` in the application for automatic observation. The tested version is **0.7.1**,
+used by integration tests. It provides RequestEvent, ResponseEvent, ErrorEvent and Builder::setEventDispatcher().
+An arbitrary release providing only ReferenceHandlerInterface is insufficient. This package does not install MCP
+automatically or update application dependencies.
 
-The PHP-FPM worker remains occupied until delivery finishes. Defaults: HTTP connect timeout 200 ms,
-total cURL timeout 5,000 ms, one attempt. Both timeout values can be reduced.
-Metrix acknowledges a batch only after Redis AOF has been flushed to disk: `WAITAOF` may take up to 2,000 ms.
-The SDK timeout allows additional time for connecting, processing the batch, and transmitting the response.
-If an integration explicitly sets the previous `timeout_ms => 1000`, remove that setting or increase it to 5,000 ms;
-the maximum allowed value is 5,000 ms.
-This limits the HTTP operation, not OS scheduling or execution time of arbitrary diagnostic callbacks.
-Diagnostic callbacks should perform only fast local writes.
+```php
+use McpStat\Client;
+use McpStat\Config;
+use McpStat\McpStat;
+
+$client = new Client(new Config(api_key: (string) getenv('MCPSTAT_COUNTER_KEY')));
+// $builder already contains the application's security settings, handlers, and tools.
+McpStat::track($builder, $client, metadata: [
+    'transport' => 'streamable_http',
+]);
+$server = $builder->build();
+```
+
+track() returns the same Builder and must run before build(). Register tools before or after track().
+The existing ReferenceHandler, event dispatcher, tool schemas, arguments, responses, and access checks are
+preserved. No tools or schema parameters are injected. Repeating track() with identical arguments does nothing.
+Different settings on the same Builder, replacing its dispatcher and tracking again, or tracking a clone
+of an already tracked Builder causes LogicException. Setup errors are explicit; the application decides
+whether to disable telemetry. Do not call setEventDispatcher() after track(): that replaces observation.
+
+The tested Builder has no dispatcher getter. To preserve the application's dispatcher, track() reads its private
+eventDispatcher property with ReflectionProperty, then installs the wrapper through the public setter.
+This is the only access to Builder internals. Re-run integration tests when upgrading MCP SDK.
+An incompatible Builder is rejected before its dispatcher is replaced.
+
+McpStatEventDispatcher observes synchronous tools/call: success, isError, and JSON-RPC Error, including
+unknown tools and schema failures that reach CallToolRequest. Timing ends at the response event, with no
+telemetry I/O. Completion of suspended Fibers (sampling/elicitation), JSON parse failures, and authentication
+failures before MCP are not covered. transport is not guessed; supply it as metadata when known.
+Valid client name/version and protocol version come from the MCP session and override supplied metadata.
+session_id is hashed with SHA-256; the application supplies mcp_user_id after authentication.
+Session and request objects are never retained in the event buffer.
+
+### Arguments and result counts
+
+capture_arguments is off by default. Pass `capture_arguments: true` to track() to enable collection.
+Before buffering, the integration recursively masks field names containing password, passwd, secret, token,
+authorization, cookie, api_key, private_key, or credential, case-insensitively, including camelCase.
+Values become [REDACTED]; original arguments are unchanged. Over 16 KiB, excessive nesting, or a JSON error
+omits arguments without losing the call event. Field-name masking cannot find every secret inside arbitrary
+text; enable collection deliberately. Metrix filtering remains an additional defense.
+
+On success, content_count is the number of MCP content blocks. result_count is determined only for an explicit
+list in structuredContent, or a JSON list in a single text block when structuredContent is absent.
+A completely empty result counts as 0; objects, arbitrary text, and ambiguous responses have an unknown count.
+Errors do not receive successful counts.
+
+Supply a result_counter for application-specific formats such as CRM:
+
+```php
+use Mcp\Schema\Result\CallToolResult;
+
+McpStat::track(
+    $builder,
+    $client,
+    result_counter: static function (string $tool_name, CallToolResult $result): ?int {
+        $data = $result->structuredContent;
+        foreach (['items', 'results'] as $field) {
+            if (isset($data[$field]) && is_array($data[$field]) && array_is_list($data[$field])) {
+                return count($data[$field]);
+            }
+        }
+        return isset($data['id']) && is_int($data['id']) && $data['id'] > 0 ? 1 : null;
+    },
+);
+```
+
+This is an alternative track() call, not a second call after the first example. Return a non-negative integer
+or null. Counter failures preserve the tool response and event, omitting result_count.
+
+### HTTP and application lifecycle
+
+For Streamable HTTP, add `new McpStatHttpMiddleware($client, $metadata)` from
+`McpStat\Integration\McpSdk` before the existing security middleware; preserve that stack.
+Use the same Client and consistent metadata for the dispatcher and middleware. The middleware observes only
+GET/DELETE, without a second POST event. Original PSR-7 responses and handler exceptions are preserved.
+Mcp-Session-Id is hashed; a valid Mcp-Protocol-Version is included as metadata.
+Timing ends when the response returns, rather than at the end of an SSE stream.
+
+track() performs no delivery, registers no shutdown handlers, and does not finish HTTP responses.
+In CRM, the application registers Response::EVENT_AFTER_SEND and flushes only after successful
+fastcgi_finish_request(). See the framework-free [PHP-FPM example](../../examples/php-fpm.php).
+For CLI/workers, flush between jobs and during controlled process termination.
+
+## Core contract
+
+Each Client owns its buffer and counters, with no static client or shared state.
+Finishing an observation and calling record() perform no network I/O. Only flush() calls the transport.
+The core does not read HTTP requests, sessions, environment variables, or framework configuration:
+the application supplies Config and metadata. Config and CurlTransport stay in one package;
+TransportInterface allows an application to supply its own delivery implementation.
+
+- startToolCall() / startHttpRequest() return a CallObservation even for invalid metadata:
+  the event is omitted and the reason is counted in diagnostics.
+- record() returns true when a completed event enters the buffer, or false when rejected.
+  This confirms local recording, not delivery to Metrix.
+- flush() returns FlushResult with accepted, dropped, and reason. An empty buffer causes no network I/O.
+- discard(reason) clears the buffer without sending; subsequent observations continue to work.
+- getStats() returns queued, queued_bytes, accepted, and dropped counters by reason for the Client's lifetime.
+  queued_bytes measures the serialized pending batch, not total PHP process memory.
+- noteDrop() accepts fixed reasons; an unknown reason is counted as observation_error.
+  after_response_unavailable and after_response_error remain available for application diagnostics.
+
+Invalid keys, endpoints, or limits cause InvalidArgumentException when Config is constructed.
+Applications may catch initialization errors if telemetry is optional. Event validation and delivery errors
+do not escape into tool handlers; applications continue handling their own tool errors.
+Diagnostics contain counts and fixed reasons, without keys, event contents, or exception messages.
+
+## Observations and data
+
+`startToolCall()` creates a `tools/call` observation; complete it with one of these methods:
+
+- `success(result_count: null, content_count: null)` — success with optional record and content-block counts.
+- `error(ErrorCategory::TOOL_ERROR)` — tool failure; for JSON-RPC errors use
+  `error(ErrorCategory::JSONRPC_ERROR, -32602)`.
+- `unknown(OutcomeReason::CANCELLED)` — unknown outcome without duration.
+
+The SDK generates a UUID v4, UTC timestamps with millisecond precision, and measures duration with `hrtime()`.
+Completing an observation again does nothing. Unfinished observations are never sent.
+`Client::record(array $event)` accepts a complete event without envelope fields, using the same validation rules.
+The application retains its error handling and authorization; the SDK does not intercept tool execution.
+
+Pass metadata as the second argument to `startToolCall()` / `startHttpRequest()`.
+Supported metadata includes transport (`stdio`, `streamable_http`, `sse`, `other`), client name/version,
+MCP protocol version, server version/build, environment, session_id, mcp_user_id, and input/output sizes.
+See `EventValidator::OPTIONAL_FIELDS` and `EventValidator::STRING_LIMITS` for complete lists and limits.
+Config's `environment` and `server_version` override observation metadata.
+
+The manual Client API does not extract metadata from sessions or requests. Supply a SHA-256 hash of the session identifier
+as `session_id`, and an opaque ID or account HMAC with a persistent secret as `mcp_user_id`.
+Do not use tokens, IP addresses, emails, names, or chat IDs. A missing ID means an unknown user.
+
+### Arguments and result counts
+
+`input_arguments` is an optional string containing a JSON object, up to 16 KiB.
+The application selects permitted data and masks secrets **before** passing it to the SDK.
+This is the manual Client API contract. The track() integration prepares arguments and counts results as above.
+Arbitrary text may contain secrets even when field names are safe.
+
+```php
+$call = $client->startToolCall('search', [
+    'input_arguments' => json_encode([
+        'query' => 'public search',
+    ], JSON_THROW_ON_ERROR),
+]);
+$call->success(result_count: 0, content_count: 1);
+```
+
+`result_count` and `content_count` are non-negative integers allowed only on successful tool calls.
+Zero differs from a missing count; leave unknown counts null. Count the current response for pagination.
+Request, response, and exception objects and arbitrary fields are rejected by the validator.
+
+### HTTP GET and DELETE
+
+```php
+$call = $client->startHttpRequest('GET', [
+    'transport' => 'streamable_http',
+]);
+// The application handles the HTTP request.
+$call->httpResponse(200);
+// For an exception without a response: $call->unknown(OutcomeReason::OTHER).
+```
+
+GET and DELETE are supported: statuses 100–399 indicate success, 400–599 indicate error with `http_error`.
+Unknown outcomes have no status or duration. POST is represented as a tool call.
+The application chooses observation boundaries, including how to measure streaming responses.
+
+## Delivery
+
+`flush()` synchronously sends the buffer to Metrix. The application chooses the delivery point:
+after completing an HTTP response or between CLI/worker jobs. Under PHP-FPM, the application can call
+`fastcgi_finish_request()` before `flush()`; the SDK does not call it automatically. The application handles
+request completion and client disconnection. The [PHP-FPM example](../../examples/php-fpm.php) sends only after successfully completing the FastCGI
+response; without FastCGI it discards the buffer without synchronous delivery. In a worker, a PHP shutdown
+handler does not replace flushing between jobs. There is no separate shutdown() method: the SDK owns no
+background tasks or persistent connections.
+
+Defaults: connect timeout 200 ms, total request timeout 5,000 ms, one attempt.
+Metrix may take up to 2,000 ms to acknowledge Redis AOF persistence, so short timeouts can lose acknowledgements.
+Configure limits through Config; timeout_ms cannot exceed 5,000. Delivery occupies the current process
+until the HTTP operation finishes; there is no background sender.
+
+The SDK sends `schema_version = 2`; the key identifies the counter, with no server_id/counter_id fields.
+The receiver must support arguments, result counts, and http_request events.
+The SDK does not update the receiver or apply its migrations.
 
 ## Buffering and failures
 
@@ -252,66 +301,53 @@ a recursive call returns `reentrant_flush`. Each HTTP batch is sent once.
 There are no automatic retries, Retry-After delays, disk persistence, or process crash recovery.
 Unfinished observations are lost when the process exits; the SDK does not infer their outcomes.
 During a prolonged Metrix outage, each request may occupy an additional worker until the HTTP timeout.
-Disable telemetry by not connecting the adapters; there is no automatic shared circuit breaker yet.
+Disable telemetry by not creating a Client; there is no automatic shared circuit breaker yet.
+
+### Custom transport
+
+TransportInterface::send(Config $config, string $payload, int $event_count): FlushResult receives a complete
+JSON envelope and its event count. It owns one time-bounded delivery attempt, including validation of its
+receiver's acknowledgement. Non-negative accepted and dropped counts must sum to event_count;
+otherwise the entire batch is dropped with invalid_transport_result. Transport exceptions become transport_error.
+Custom transports enforce their own timeout: Client cannot interrupt arbitrary PHP code.
+
+The buffer is extracted before send(). Events recorded on the same Client during delivery remain for the next
+flush(); a recursive flush() returns reentrant_flush. Both the outgoing batch and a new bounded buffer may exist
+in memory during delivery. Network retries, automatic sending, and background processes in a custom transport
+are outside the SDK contract.
 
 ## Checks
 
-Run these commands from the `php-sdk` repository root:
+From the `php-sdk` root:
 
 ```sh
 composer validate --strict
 composer install
-composer test
 composer lint
-```
-
-Code style uses `.php-cs-fixer.dist.php`. If PHP CS Fixer 3 is installed separately:
-
-```sh
+composer test
 php-cs-fixer fix --dry-run --diff --sequential
 ```
 
-To test adapters, use the autoloader of an application with Yii2 and the required MCP SDK revision installed:
+Install PHP CS Fixer 3 separately; it uses `.php-cs-fixer.dist.php`.
+SDK tests use the package's own Composer autoloader and require-dev dependencies, including MCP SDK 0.7.1.
+No CRM, Yii, or receiver is needed. McpFlowTest runs a real in-memory MCP exchange; IntegrationTest covers
+track(), dispatcher preservation, opt-in capture, redaction, and HTTP middleware, with no integration skips.
+Isolated PHP-FPM and local fake Metrix check:
 
 ```sh
-MCPSTAT_SDK_TEST_AUTOLOAD=/absolute/path/to/application/vendor/autoload.php composer test
+MCPSTAT_SDK_TEST_FPM=/absolute/path/to/php-fpm python3 tests/transport_http.py
 ```
 
-Adapter tests are explicitly skipped when optional dependencies are missing. Core tests always run.
-The contract is also checked against the Metrix validator when its autoloader is available to the test runner.
+This checks response before delivery, TLS, redirect/retry rejection, timeouts, response limits,
+HTTP errors, and a 202 acknowledgement delayed by over two seconds. No live services or databases are used.
 
-Isolated tests with real PHP-FPM and a local Metrix simulator:
+## Compatibility and CI
 
-```sh
-MCPSTAT_SDK_TEST_AUTOLOAD=/absolute/path/to/application/vendor/autoload.php \
-MCPSTAT_SDK_TEST_FPM=/absolute/path/to/php-fpm \
-python3 tests/transport_http.py
-```
+Only `McpStat\Integration\Yii2\YiiAfterResponse` has been removed.
+The MCP dispatcher and HTTP middleware remain in this package; track() is the recommended entry point.
+Argument capture is now explicit opt-in. See [CHANGELOG](../../CHANGELOG.md) for migration.
 
-These cover responding to the client before delivery, TLS, no redirects or retries, timeouts, response size limits,
-HTTP errors, and 202 acknowledgements, including a delay longer than two seconds with the default SDK timeout.
-No production application, databases, or real Metrix receiver are used.
-
-## CI and releases
-
-The workflow [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) is located in the `php-sdk` repository root.
-GitHub Actions runs on push, pull requests, and manual dispatch:
-
-- PHP 8.1–8.5: validate `composer.json`, install test dependencies, run `composer lint` and `composer test`.
-- PHP 8.1: check PSR-12 and project rules with PHP CS Fixer 3 without modifying files.
-
-Tests run without optional dependencies; skipped adapter tests are listed in the log.
-CI does not test integration with Yii2, MCP SDK, or real PHP-FPM; use the commands above for those checks.
-The workflow does not publish packages, create tags, or require application secrets.
-See the [GitHub Actions workflow syntax documentation](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax).
-
-The package is distributed under the [MIT license](../../LICENSE), with `license: MIT` in `composer.json`.
-CI validates Composer metadata with `--strict`. Package versions are derived from Git tags such as `v0.3.0`.
-Packagist auto-updates are configured through a GitHub webhook for the `push` event.
-Pushing a new tag to GitHub automatically triggers version indexing in Packagist;
-there is no need to click Update on the package page.
-
-The SDK sends `schema_version = 2`; the counter is identified by its key. Neither configuration nor payloads
-include `server_id` or `counter_id`. The configuration example temporarily accepts the older
-`MCPSTAT_PROJECT_KEY` variable as a fallback key source. The receiver still supports older v1 SDKs:
-their supplied server_id must match Counter.server_id.
+[CI](../../.github/workflows/ci.yml) checks Composer, syntax, and tests on PHP 8.1–8.5,
+and style on PHP 8.1. A separate CI job installs without require-dev and runs
+php tests/core_smoke.php to check the standalone core. Run the PHP-FPM check separately as above.
+The workflow does not publish the package. Git tags define versions; license: [MIT](../../LICENSE).
