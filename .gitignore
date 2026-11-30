@@ -1,0 +1,6 @@
+/vendor/
+/.phpunit.cache/
+/composer.lock
+
+/tests/__pycache__/
+/.php-cs-fixer.cache

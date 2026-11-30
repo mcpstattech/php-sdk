@@ -1,0 +1,228 @@
+<?php
+
+declare(strict_types=1);
+
+namespace McpStat\Tests;
+
+use DateTimeImmutable;
+use DateTimeZone;
+use InvalidArgumentException;
+use McpStat\Client;
+use McpStat\Config;
+use McpStat\ErrorCategory;
+use McpStat\EventValidator;
+use McpStat\FlushResult;
+use McpStat\OutcomeReason;
+use McpStat\Transport\TransportInterface;
+use metrix\forms\EventBatchForm;
+use PHPUnit\Framework\TestCase;
+use RuntimeException;
+
+final class ClientTest extends TestCase
+{
+    public function testMetadataOnlyEventsValidateAndCompleteOnce(): void
+    {
+        $transport = new class () implements TransportInterface {
+            public array $batch = [];
+
+            public function send(Config $config, string $payload, int $event_count): FlushResult
+            {
+                $this->batch = json_decode($payload, true, 16, JSON_THROW_ON_ERROR);
+                return new FlushResult($event_count, 0, 'accepted');
+            }
+        };
+        $client = new Client(new Config(str_repeat('k', 32), environment: 'test'), $transport);
+        $call = $client->startToolCall('search');
+        $call->success();
+        $call->error(ErrorCategory::TOOL_ERROR);
+        $client->startToolCall('error')->error(ErrorCategory::JSONRPC_ERROR, -32602);
+        $client->startToolCall('unknown')->unknown(OutcomeReason::CANCELLED);
+        self::assertSame(3, $client->getStats()['queued']);
+        self::assertSame(3, $client->flush()->accepted);
+        self::assertSame('empty', $client->flush()->reason);
+        self::assertArrayNotHasKey('server_id', $transport->batch);
+        self::assertSame(2, $transport->batch['schema_version']);
+        self::assertSame(2, $transport->batch['schema_version']);
+        $events = $transport->batch['events'];
+        self::assertCount(3, array_unique(array_column($events, 'event_id')));
+        foreach ($events as $event) {
+            self::assertTrue(EventValidator::validate($event));
+            self::assertSame('test', $event['environment']);
+            if (class_exists('metrix\\forms\\EventBatchForm')) {
+                $form = new EventBatchForm([
+                    'payload' => $transport->batch,
+                ]);
+                self::assertTrue($form->validate(), json_encode($form->errors));
+            }
+        }
+        self::assertSame('success', $events[0]['outcome']);
+        self::assertIsInt($events[0]['duration_ms']);
+        self::assertSame(-32602, $events[1]['jsonrpc_error_code']);
+        self::assertArrayNotHasKey('duration_ms', $events[2]);
+        self::assertArrayNotHasKey('api_key', $transport->batch);
+    }
+
+    public function testToolArgumentsAndCountsHaveTheSameContractAsMetrix(): void
+    {
+        $event = [
+            'event_id' => '550e8400-e29b-41d4-a716-446655440000',
+            'started_at' => (new DateTimeImmutable('now', new DateTimeZone('UTC')))->format('Y-m-d\TH:i:s.v\Z'),
+            'mcp_method' => 'tools/call',
+            'tool_name' => 'search',
+            'outcome' => 'success',
+        ];
+        $cases = [
+            [true, ['input_arguments' => '{}', 'result_count' => 0, 'content_count' => 1]],
+            [true, ['input_arguments' => '{"query":"Yii2"}', 'result_count' => 12]],
+            [true, ['input_arguments' => '{"query":"' . str_repeat('x', 16372) . '"}']],
+            [false, ['input_arguments' => '{"query":"' . str_repeat('x', 16373) . '"}']],
+            [false, ['input_arguments' => null]],
+            [false, ['input_arguments' => []]],
+            [false, ['input_arguments' => '[]']],
+            [false, ['input_arguments' => '{bad}']],
+            [false, ['result_count' => -1]],
+            [false, ['result_count' => null]],
+            [false, ['result_count' => '0']],
+            [false, ['content_count' => 1.5]],
+            [false, ['result_count' => 0, 'outcome' => 'error', 'error_category' => 'tool_error']],
+            [false, ['content_count' => 0, 'outcome' => 'unknown', 'outcome_reason' => 'other']],
+        ];
+        foreach ($cases as [$valid, $changes]) {
+            $copy = array_replace($event, $changes);
+            self::assertSame($valid, EventValidator::validate($copy), json_encode($changes));
+            if (class_exists(EventBatchForm::class)) {
+                $form = new EventBatchForm(['payload' => [
+                    'schema_version' => 2,
+                    'events' => [$copy],
+                ]]);
+                self::assertSame($valid, $form->validate(), json_encode($form->errors));
+            }
+        }
+    }
+
+    public function testBadMetadataDoesNotPoisonOtherEvents(): void
+    {
+        $client = new Client(new Config(str_repeat('k', 32)));
+        $client->startToolCall('search')->success();
+        $client->startToolCall("bad\nname")->error(ErrorCategory::JSONRPC_ERROR, -32601);
+        $client->startToolCall(str_repeat('x', 257))->success();
+        $client->startToolCall('search', [
+            'arguments' => 'secret',
+        ])->success();
+        $client->startToolCall('search', [
+            'client_name' => "bad\x7f",
+        ])->success();
+        self::assertSame(1, $client->getStats()['queued']);
+        self::assertSame(3, $client->getStats()['dropped']['invalid_event']);
+        self::assertSame(1, $client->getStats()['dropped']['invalid_metadata']);
+    }
+
+    public function testCountAndEncodedByteCapsDropNewEvents(): void
+    {
+        $client = new Client(new Config(str_repeat('k', 32), max_events: 1));
+        $client->startToolCall('first')->success();
+        $client->startToolCall('second')->success();
+        self::assertSame(1, $client->getStats()['queued']);
+        self::assertSame(1, $client->getStats()['dropped']['buffer_full']);
+        $small = new Client(new Config(str_repeat('k', 32), max_buffer_bytes: 1024));
+        $small->startToolCall(str_repeat('😀', 256))->success();
+        self::assertSame(0, $small->getStats()['queued']);
+        self::assertSame(1, $small->getStats()['dropped']['buffer_full']);
+    }
+
+    public function testFlushClearsBeforeSendingAndSwallowsTransportExceptions(): void
+    {
+        $transport = new class () implements TransportInterface {
+            public Client $client;
+            public int $calls = 0;
+
+            public function send(Config $config, string $payload, int $event_count): FlushResult
+            {
+                $this->calls++;
+                TestCase::assertSame(0, $this->client->getStats()['queued']);
+                TestCase::assertSame('reentrant_flush', $this->client->flush()->reason);
+                throw new RuntimeException('Secret transport error');
+            }
+        };
+        $client = new Client(new Config(str_repeat('k', 32)), $transport);
+        $transport->client = $client;
+        $client->startToolCall('search')->success();
+        $result = $client->flush();
+        self::assertSame('transport_error', $result->reason);
+        self::assertSame(1, $result->dropped);
+        self::assertSame('empty', $client->flush()->reason);
+        self::assertSame(1, $transport->calls);
+        self::assertSame([
+            'transport_error' => 1,
+        ], $client->getStats()['dropped']);
+    }
+
+    public function testInvalidEventCombinationsAreRejected(): void
+    {
+        $event = [
+            'event_id' => '550e8400-e29b-41d4-a716-446655440000',
+            'started_at' => (new DateTimeImmutable('now', new DateTimeZone('UTC')))->format('Y-m-d\TH:i:s.v\Z'),
+            'mcp_method' => 'tools/call',
+            'tool_name' => 'search',
+            'outcome' => 'success',
+        ];
+        foreach ([
+            [
+                'event_type' => null,
+            ],
+            [
+                'error_category' => 'tool_error',
+            ],
+            [
+                'outcome' => 'error',
+            ],
+            [
+                'outcome' => 'unknown',
+                'outcome_reason' => 'shutdown',
+                'duration_ms' => 0,
+            ],
+            [
+                'duration_ms' => -1,
+            ],
+            [
+                'transport' => 'http',
+            ],
+            [
+                'output' => 'secret',
+            ],
+            [
+                'started_at' => "bad\0time",
+            ],
+        ] as $changes) {
+            self::assertFalse(EventValidator::validate(array_replace($event, $changes)));
+        }
+    }
+
+    public function testConfigurationRejectsUnsafeEndpointAndRedactsKey(): void
+    {
+        $config = new Config(str_repeat('k', 32));
+        ob_start();
+        var_dump($config);
+        $debug = ob_get_clean();
+        self::assertStringNotContainsString($config->api_key, $debug);
+        $this->expectException(InvalidArgumentException::class);
+        new Config(str_repeat('k', 32), 'http://127.0.0.1/v1/events');
+    }
+
+    public function testDuplicateManualUuidCannotPoisonTheBatch(): void
+    {
+        $client = new Client(new Config(str_repeat('k', 32)));
+        $event = [
+            'event_id' => '550e8400-e29b-41d4-a716-446655440000',
+            'started_at' => (new DateTimeImmutable('now', new DateTimeZone('UTC')))->format('Y-m-d\TH:i:s.v\Z'),
+            'mcp_method' => 'tools/call',
+            'tool_name' => 'search',
+            'outcome' => 'success',
+        ];
+        self::assertTrue($client->record($event));
+        $event['event_id'] = strtoupper($event['event_id']);
+        self::assertFalse($client->record($event));
+        self::assertSame(1, $client->getStats()['queued']);
+        self::assertSame(1, $client->getStats()['dropped']['duplicate_event']);
+    }
+}
