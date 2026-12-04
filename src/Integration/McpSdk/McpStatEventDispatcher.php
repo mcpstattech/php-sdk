@@ -10,8 +10,20 @@ use Mcp\Event\ErrorEvent;
 use Mcp\Event\RequestEvent;
 use Mcp\Event\ResponseEvent;
 use Mcp\Schema\Content\TextContent;
+use Mcp\Schema\Enum\ProtocolVersion;
+use Mcp\Schema\JsonRpc\MessageInterface;
 use Mcp\Schema\Request\CallToolRequest;
+use Mcp\Schema\Request\InitializeRequest;
+use Mcp\Schema\Request\ListToolsRequest;
+use Mcp\Schema\RequestMeta;
 use Mcp\Schema\Result\CallToolResult;
+use Mcp\Schema\Result\InitializeResult;
+use Mcp\Schema\Result\InputRequiredResult;
+use Mcp\Schema\Result\ListToolsResult;
+use Mcp\Server\Event\ErrorEvent as ServerErrorEvent;
+use Mcp\Server\Event\RequestEvent as ServerRequestEvent;
+use Mcp\Server\Event\ResponseEvent as ServerResponseEvent;
+use Mcp\Server\Session\EphemeralSessionInterface;
 use McpStat\Client;
 use McpStat\ErrorCategory;
 use McpStat\EventValidator;
@@ -21,7 +33,7 @@ use RuntimeException;
 use Throwable;
 use WeakMap;
 
-/** Наблюдение за синхронными tools/call без изменения запросов, ответов и авторизации MCP. */
+/** Наблюдение за синхронными tools/call, initialize и tools/list без изменения протокола MCP. */
 final class McpStatEventDispatcher implements EventDispatcherInterface
 {
     private WeakMap $pending;
@@ -47,29 +59,47 @@ final class McpStatEventDispatcher implements EventDispatcherInterface
         // Исключения существующего dispatcher сохраняют исходную семантику приложения.
         $event = $this->delegate?->dispatch($event) ?? $event;
         try {
-            if (!$event instanceof RequestEvent && !$event instanceof ResponseEvent && !$event instanceof ErrorEvent) {
+            if (!$event instanceof RequestEvent && !$event instanceof ResponseEvent && !$event instanceof ErrorEvent
+                && !$event instanceof ServerRequestEvent && !$event instanceof ServerResponseEvent
+                && !$event instanceof ServerErrorEvent) {
                 return $event;
             }
             $request = $event->getRequest();
-            if (!$request instanceof CallToolRequest) {
+            if (!$request instanceof CallToolRequest
+                && !$request instanceof InitializeRequest && !$request instanceof ListToolsRequest) {
                 return $event;
             }
-            if ($event instanceof RequestEvent) {
+            if ($event instanceof RequestEvent || $event instanceof ServerRequestEvent) {
                 if (!isset($this->pending[$request])) {
-                    $metadata = [
-                        'session_id' => hash('sha256', (string) $event->getSession()->getId()),
-                    ];
+                    $session = $event->getSession();
+                    $request_meta = $session->get(RequestMeta::class);
+                    $modern = $request_meta instanceof RequestMeta;
+                    $metadata = [];
+                    if (!$modern && !$session instanceof EphemeralSessionInterface) {
+                        $metadata['session_id'] = hash('sha256', (string) $session->getId());
+                    }
                     foreach ([
-                        'client_name' => 'client_info.name',
-                        'client_version' => 'client_info.version',
-                        'mcp_protocol_version' => 'protocol_version',
-                    ] as $field => $session_key) {
-                        $value = $event->getSession()->get($session_key);
+                        'client_name' => $modern ? $request_meta->clientInfo?->name : $session->get('client_info.name'),
+                        'client_version' => $modern
+                            ? $request_meta->clientInfo?->version : $session->get('client_info.version'),
+                        'mcp_protocol_version' => $modern
+                            ? $request_meta->protocolVersion : $session->get('protocol_version'),
+                    ] as $field => $value) {
                         if (EventValidator::validString($value, EventValidator::STRING_LIMITS[$field])) {
                             $metadata[$field] = $value;
                         }
                     }
-                    if ($this->capture_arguments) {
+                    if ($request instanceof InitializeRequest) {
+                        foreach ([
+                            'client_name' => $request->clientInfo->name,
+                            'client_version' => $request->clientInfo->version,
+                        ] as $field => $value) {
+                            if (EventValidator::validString($value, EventValidator::STRING_LIMITS[$field])) {
+                                $metadata[$field] = $value;
+                            }
+                        }
+                    }
+                    if ($request instanceof CallToolRequest && $this->capture_arguments) {
                         try {
                             $arguments = $this->sanitizeArguments($request->arguments);
                             $json = json_encode((object) $arguments, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
@@ -81,12 +111,24 @@ final class McpStatEventDispatcher implements EventDispatcherInterface
                         }
                     }
                     $http_metadata = $this->metadata_provider !== null ? ($this->metadata_provider)() : [];
-                    // Сессию берём из MCP, а версию текущего HTTP-запроса — из его контекста.
+                    // В modern-режиме используем проверенный контекст MCP, а не временный ID Session.
                     unset($http_metadata['session_id']);
-                    $this->pending[$request] = $this->client->startToolCall(
-                        $request->name,
-                        $http_metadata + $metadata + $this->metadata,
-                    );
+                    $metadata = $modern
+                        ? $metadata + $http_metadata + $this->metadata
+                        : $http_metadata + $metadata + $this->metadata;
+                    if ($modern || $session instanceof EphemeralSessionInterface) {
+                        unset($metadata['session_id']);
+                    }
+                    if ($modern && $request_meta->clientInfo === null && !$request instanceof InitializeRequest) {
+                        // Отсутствующий clientInfo не заменяем данными предыдущего подключения.
+                        unset($metadata['client_name'], $metadata['client_version']);
+                    }
+                    if ($request instanceof CallToolRequest) {
+                        $this->pending[$request] = $this->client->startToolCall($request->name, $metadata);
+                    } else {
+                        unset($metadata['input_arguments']);
+                        $this->pending[$request] = $this->client->startMcpRequest($request::getMethod(), $metadata);
+                    }
                 }
                 return $event;
             }
@@ -95,11 +137,20 @@ final class McpStatEventDispatcher implements EventDispatcherInterface
             if ($call === null) {
                 return $event;
             }
-            if ($event instanceof ErrorEvent) {
+            if ($event instanceof ErrorEvent || $event instanceof ServerErrorEvent) {
                 $call->error(ErrorCategory::JSONRPC_ERROR, $event->getError()->code);
             } else {
                 $result = $event->getResponse()->result;
-                if (!$result instanceof CallToolResult) {
+                if ($result instanceof InputRequiredResult) {
+                    // Считаем отдельные попытки: промежуточный ответ ещё не означает успех инструмента.
+                    $call->unknown(OutcomeReason::OTHER);
+                } elseif ($request instanceof InitializeRequest && $result instanceof InitializeResult) {
+                    $version = $result->protocolVersion ?? (method_exists(ProtocolVersion::class, 'latestHandshake')
+                        ? ProtocolVersion::latestHandshake() : MessageInterface::PROTOCOL_VERSION);
+                    $call->initialized($version->value);
+                } elseif ($request instanceof ListToolsRequest && $result instanceof ListToolsResult) {
+                    $call->success();
+                } elseif (!$request instanceof CallToolRequest || !$result instanceof CallToolResult) {
                     $call->unknown(OutcomeReason::OTHER);
                 } elseif ($result->isError) {
                     $call->error(ErrorCategory::TOOL_ERROR);
@@ -151,7 +202,9 @@ final class McpStatEventDispatcher implements EventDispatcherInterface
     private function countResults(CallToolResult $result): ?int
     {
         $data = $result->structuredContent;
-        if ($data === null && count($result->content) === 1 && $result->content[0] instanceof TextContent) {
+        $has_structured = method_exists($result, 'hasStructuredContent')
+            ? $result->hasStructuredContent() : $data !== null;
+        if (!$has_structured && count($result->content) === 1 && $result->content[0] instanceof TextContent) {
             $data = json_decode($result->content[0]->text, false, 32);
         }
         if ($this->result_path !== null) {
@@ -170,6 +223,6 @@ final class McpStatEventDispatcher implements EventDispatcherInterface
             return count($data);
         }
 
-        return $result->content === [] && $result->structuredContent === null ? 0 : null;
+        return $result->content === [] && !$has_structured ? 0 : null;
     }
 }

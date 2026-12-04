@@ -10,7 +10,7 @@ final class CallObservation
 {
     private bool $finished = false;
 
-    /** @internal Создаётся через Client::startToolCall() или Client::startHttpRequest(). */
+    /** @internal Создаётся через методы Client::startToolCall(), startMcpRequest() или startHttpRequest(). */
     public function __construct(
         private readonly Client $client,
         private ?array $event,
@@ -28,6 +28,14 @@ final class CallObservation
             $fields['content_count'] = $content_count;
         }
         $this->finish('success', $fields);
+    }
+
+    /** Подтверждает initialize с версией протокола, возвращённой сервером. */
+    public function initialized(string $protocol_version): void
+    {
+        $this->finish('success', [
+            'mcp_protocol_version' => $protocol_version,
+        ]);
     }
 
     public function error(ErrorCategory $category, ?int $jsonrpc_error_code = null): void
@@ -75,7 +83,7 @@ final class CallObservation
             if ($outcome !== 'unknown') {
                 $event['duration_ms'] = max(0, (int) ((hrtime(true) - $this->started_ns) / 1000000));
             }
-            $this->client->record($event + $fields);
+            $this->client->record(array_replace($event, $fields));
         } catch (Throwable) {
             $this->client->noteDrop('observation_error');
         }

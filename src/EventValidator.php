@@ -26,26 +26,32 @@ final class EventValidator
         'client_name', 'client_version', 'server_version', 'server_build', 'environment',
         'mcp_protocol_version', 'input_size_bytes', 'output_size_bytes',
         'session_id', 'mcp_user_id', 'event_type', 'http_method', 'http_status_code',
-        'input_arguments', 'result_count', 'content_count',
+        'input_arguments', 'result_count', 'content_count', 'client_ip',
     ];
 
     public static function validate(array $event): bool
     {
         $http = ($event['event_type'] ?? 'tool_call') === 'http_request';
+        $tool = ($event['event_type'] ?? 'tool_call') === 'tool_call';
         $required = ['event_id', 'started_at', 'outcome'];
-        $required = array_merge($required, $http ? ['http_method'] : ['mcp_method', 'tool_name']);
+        $required = array_merge($required, $http ? ['http_method'] : ['mcp_method']);
+        if ($tool) {
+            $required[] = 'tool_name';
+        }
         if (array_diff($required, array_keys($event))
             || array_diff(array_keys($event), array_merge($required, self::OPTIONAL_FIELDS))
             || !is_string($event['event_id'])
             || !preg_match('/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iD', $event['event_id'])
-            || (!$http && ($event['mcp_method'] ?? null) !== 'tools/call')
+            || ($tool && ($event['mcp_method'] ?? null) !== 'tools/call')
+            || (!$http && !$tool && !in_array($event['mcp_method'] ?? null, ['initialize', 'tools/list'], true))
             || !in_array($event['outcome'], ['success', 'error', 'unknown'], true)) {
             return false;
         }
         if ((array_key_exists('event_type', $event)
-            && !in_array($event['event_type'], ['tool_call', 'http_request'], true))
+            && !in_array($event['event_type'], ['tool_call', 'http_request', 'mcp_request'], true))
             || ($http && (array_key_exists('mcp_method', $event) || array_key_exists('tool_name', $event)
                 || !in_array($event['http_method'] ?? null, ['GET', 'DELETE'], true)))
+            || (!$http && !$tool && array_key_exists('tool_name', $event))
             || (!$http && (array_key_exists('http_method', $event) || array_key_exists('http_status_code', $event)))) {
             return false;
         }
@@ -69,7 +75,7 @@ final class EventValidator
             return false;
         }
         foreach (self::STRING_LIMITS as $field => $limit) {
-            if (((!$http && $field === 'tool_name') || array_key_exists($field, $event))
+            if ((($tool && $field === 'tool_name') || array_key_exists($field, $event))
                 && !self::validString($event[$field] ?? null, $limit)) {
                 return false;
             }
@@ -83,16 +89,20 @@ final class EventValidator
             && !in_array($event['transport'], ['stdio', 'streamable_http', 'sse', 'other'], true)) {
             return false;
         }
+        if (array_key_exists('client_ip', $event) && (!is_string($event['client_ip'])
+            || filter_var($event['client_ip'], FILTER_VALIDATE_IP) === false)) {
+            return false;
+        }
         if (array_key_exists('input_arguments', $event)) {
             $arguments = $event['input_arguments'];
-            if ($http || !is_string($arguments) || strlen($arguments) > 16384
+            if (!$tool || !is_string($arguments) || strlen($arguments) > 16384
                 || !mb_check_encoding($arguments, 'UTF-8')
                 || !is_object(json_decode($arguments, false, 32))) {
                 return false;
             }
         }
         foreach (['result_count', 'content_count'] as $field) {
-            if (array_key_exists($field, $event) && ($http || $event['outcome'] !== 'success')) {
+            if (array_key_exists($field, $event) && (!$tool || $event['outcome'] !== 'success')) {
                 return false;
             }
         }

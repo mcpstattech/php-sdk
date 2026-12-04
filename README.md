@@ -18,7 +18,8 @@ Examples: [basic observation](examples/basic.php), [PHP-FPM](examples/php-fpm.ph
 For Streamable HTTP, use [StreamableHttpIntegration](examples/streamable-http.php):
 connect the Builder, install its middleware, then flush after the response.
 `McpStat::track()` remains available for lower-level or stdio integration.
-MCP integration uses an application-installed `mcp/sdk` (tested: 0.7.1).
+MCP integration uses an application-installed `mcp/sdk` (tested: 0.7.1 and 0.10.0).
+MCP 2026-07-28 requires `mcp/sdk` 0.10.0 and PHP 8.2+; the standalone core still supports PHP 8.1.
 Argument capture is opt-in. The application owns delivery timing through `flush()`.
 
 ## Documentation

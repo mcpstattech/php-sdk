@@ -9,6 +9,23 @@ PHP 8.1+, ext-curl, and ext-mbstring remain required; there are no third-party P
 
 ### Added
 
+- MCP 2026-07-28 instrumentation with mcp/sdk 0.10.0, preserving the 0.7.1 event API and older protocol revisions.
+  Validated per-request client metadata replaces session identity for modern requests; temporary session IDs
+  are not exported. Native SDK discovery, transport validation, and access checks remain unchanged.
+- MRTR input_required attempts remain unknown until a separate retry completes; no logical-call aggregation
+  or background Tasks completion tracking is added. Explicit structured null no longer falls back to text.
+- CI tests both MCP SDK versions; 0.10.0 integration requires PHP 8.2+, while the core retains PHP 8.1.
+
+- Automatic initialize/tools/list observations use event_type=mcp_request, including JSON-RPC errors,
+  client/session metadata and the negotiated initialize protocol version. No initialization parameters,
+  tool catalogs or cursors are collected. Manual integrations can use startMcpRequest()/initialized().
+  Requires the updated Metrix receiver; tool-call metrics keep their existing scope.
+
+- Optional client_ip metadata accepts IPv4/IPv6. StreamableHttpIntegration captures REMOTE_ADDR per request;
+  client_ip_resolver supports application-validated proxy addresses or disabling capture. Proxy headers
+  are ignored by default; missing/invalid addresses and resolver failures do not drop the event.
+  Requires the updated Metrix receiver and client_ip ClickHouse migration before use.
+
 - StreamableHttpIntegration owns shared Client/metadata wiring for Builder observation and HTTP middleware,
   exposing track(), middleware(), and flush(). HTTP context is scoped to a request and isolated across Fibers.
 - POST requests supply their validated MCP protocol version to the tool observer without a duplicate HTTP event.
@@ -20,7 +37,7 @@ PHP 8.1+, ext-curl, and ext-mbstring remain required; there are no third-party P
   application's existing dispatcher, and prevents duplicate registration with identical settings.
   Conflicting registration fails explicitly without replacing the current dispatcher.
 - The MCP dispatcher and GET/DELETE middleware remain in the same package. Integration tests use
-  mcp/sdk 0.7.1. Core-only applications do not need to install MCP or PSR dependencies.
+  mcp/sdk 0.7.1 and 0.10.0. Core-only applications do not need to install MCP or PSR dependencies.
 - Framework-free examples cover manual observations, track(), PHP-FPM, and workers.
 - CI runs real MCP integration tests and separately checks the core without dev dependencies.
 - Composer archives exclude installed dependencies, local caches, and composer.lock.

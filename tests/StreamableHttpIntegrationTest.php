@@ -4,13 +4,20 @@ declare(strict_types=1);
 
 namespace McpStat\Tests;
 
+use Closure;
 use Fiber;
 use InvalidArgumentException;
+use Mcp\Event\ErrorEvent;
 use Mcp\Event\RequestEvent;
 use Mcp\Event\ResponseEvent;
+use Mcp\Schema\ClientCapabilities;
 use Mcp\Schema\Content\TextContent;
+use Mcp\Schema\Implementation;
+use Mcp\Schema\JsonRpc\Error;
 use Mcp\Schema\JsonRpc\Response as McpResponse;
 use Mcp\Schema\Request\CallToolRequest;
+use Mcp\Schema\Request\InitializeRequest;
+use Mcp\Schema\Request\ListToolsRequest;
 use Mcp\Schema\Result\CallToolResult;
 use Mcp\Server;
 use Mcp\Server\Session\SessionInterface;
@@ -135,6 +142,8 @@ final class StreamableHttpIntegrationTest extends TestCase
     {
         $integration = new StreamableHttpIntegration($this->client, result_path: 'items');
         $builder = Server::builder()->setServerInfo('test-http', '1.0.0');
+        // Сценарий проверяет legacy-подключение с сохраняемой сессией в обеих версиях SDK.
+        $builder->setSession();
         $builder->addTool(static fn (): CallToolResult => new CallToolResult([], structuredContent: [
             'items' => [1, 2],
         ]), 'search');
@@ -158,6 +167,10 @@ final class StreamableHttpIntegrationTest extends TestCase
             ],
             [
                 'id' => 2,
+                'method' => 'tools/list',
+            ],
+            [
+                'id' => 3,
                 'method' => 'tools/call',
                 'params' => [
                     'name' => 'search',
@@ -168,24 +181,36 @@ final class StreamableHttpIntegrationTest extends TestCase
             'Mcp-Protocol-Version' => '2025-06-18',
             'Content-Type' => 'application/json',
         ];
-        foreach ($messages as $message) {
+        foreach ($messages as $index => $message) {
             $request = new ServerRequest('POST', 'http://localhost/mcp', $headers, json_encode([
                 'jsonrpc' => '2.0',
-            ] + $message, JSON_THROW_ON_ERROR));
+            ] + $message, JSON_THROW_ON_ERROR), serverParams: ['REMOTE_ADDR' => '2001:db8::1']);
             $response = $server->run(new StreamableHttpTransport($request, middleware: [
                 $integration->middleware(),
                 ...StreamableHttpTransport::defaultMiddleware(),
             ]));
             self::assertLessThan(300, $response->getStatusCode());
+            self::assertSame([1, 1, 2, 3][$index], $this->client->getStats()['queued']);
             if ($response->hasHeader('Mcp-Session-Id')) {
                 $headers['Mcp-Session-Id'] = $response->getHeaderLine('Mcp-Session-Id');
             }
         }
         $result = json_decode((string) $response->getBody(), true, 16, JSON_THROW_ON_ERROR);
         self::assertSame([1, 2], $result['result']['structuredContent']['items']);
-        self::assertSame(1, $integration->flush()->accepted);
-        self::assertSame('2025-06-18', $this->batch['events'][0]['mcp_protocol_version']);
-        self::assertSame(2, $this->batch['events'][0]['result_count']);
+        self::assertSame(3, $integration->flush()->accepted);
+        self::assertSame(
+            ['initialize', 'tools/list', 'tools/call'],
+            array_column($this->batch['events'], 'mcp_method'),
+        );
+        foreach ($this->batch['events'] as $event) {
+            self::assertSame('test-http', $event['client_name']);
+            self::assertSame('2001:db8::1', $event['client_ip']);
+            self::assertTrue(EventValidator::validate($event));
+        }
+        self::assertSame('mcp_request', $this->batch['events'][0]['event_type']);
+        self::assertSame('mcp_request', $this->batch['events'][1]['event_type']);
+        self::assertSame('2025-06-18', $this->batch['events'][2]['mcp_protocol_version']);
+        self::assertSame(2, $this->batch['events'][2]['result_count']);
 
         $request = $request->withHeader('Mcp-Protocol-Version', 'unsupported');
         $response = $server->run(new StreamableHttpTransport($request, middleware: [
@@ -209,7 +234,7 @@ final class StreamableHttpIntegrationTest extends TestCase
         });
         $request = new ServerRequest('POST', 'https://example.test/mcp', [
             'Mcp-Protocol-Version' => '2025-06-18',
-        ]);
+        ], serverParams: ['REMOTE_ADDR' => '192.0.2.1']);
         try {
             $integration->process($request, $handler);
             self::fail('Application exceptions must be preserved.');
@@ -222,8 +247,12 @@ final class StreamableHttpIntegrationTest extends TestCase
             $this->observe($dispatcher, 'next-request');
             return new Response(200);
         });
-        $integration->process($request->withoutHeader('Mcp-Protocol-Version'), $handler);
+        $integration->process(new ServerRequest('POST', '/'), $handler);
         self::assertSame(3, $integration->flush()->accepted);
+        self::assertSame(
+            ['192.0.2.1', null, null],
+            array_map(static fn ($event) => $event['client_ip'] ?? null, $this->batch['events']),
+        );
         self::assertSame(
             ['2025-06-18', '2025-03-26', '2025-03-26'],
             array_column($this->batch['events'], 'mcp_protocol_version'),
@@ -243,15 +272,16 @@ final class StreamableHttpIntegrationTest extends TestCase
         });
         $first = new Fiber(static fn () => $integration->process(new ServerRequest('POST', '/', [
             'Mcp-Protocol-Version' => '2025-06-18',
-        ]), $handler));
+        ], serverParams: ['REMOTE_ADDR' => '192.0.2.1']), $handler));
         $second = new Fiber(static fn () => $integration->process(new ServerRequest('POST', '/', [
             'Mcp-Protocol-Version' => '2025-03-26',
-        ]), $handler));
+        ], serverParams: ['REMOTE_ADDR' => '2001:db8::2']), $handler));
         $first->start();
         $second->start();
         $first->resume();
         $second->resume();
         self::assertSame(2, $integration->flush()->accepted);
+        self::assertSame(['192.0.2.1', '2001:db8::2'], array_column($this->batch['events'], 'client_ip'));
         self::assertSame(
             ['2025-06-18', '2025-03-26'],
             array_column($this->batch['events'], 'mcp_protocol_version'),
@@ -303,6 +333,109 @@ final class StreamableHttpIntegrationTest extends TestCase
         foreach ($this->batch['events'] as $event) {
             self::assertArrayNotHasKey('mcp_protocol_version', $event);
         }
+    }
+
+    public function testMcpRequestFailuresDoNotLeakPayloadsOrCallToolCounters(): void
+    {
+        $counts = 0;
+        $integration = new StreamableHttpIntegration(
+            $this->client,
+            metadata: ['input_arguments' => '{"private":"not-a-tool"}'],
+            result_counter: static function () use (&$counts): int {
+                return ++$counts;
+            },
+            capture_arguments: true,
+        );
+        $builder = $integration->track(Server::builder());
+        $dispatcher = (new ReflectionProperty($builder, 'eventDispatcher'))->getValue($builder);
+        $requests = [
+            new InitializeRequest('2025-06-18', new ClientCapabilities(), new Implementation('test-init', '1.2')),
+            new ListToolsRequest('private-cursor'),
+        ];
+        foreach ($requests as $request) {
+            $start = new RequestEvent($request, $this->session);
+            $dispatcher->dispatch($start);
+            $dispatcher->dispatch($start);
+            $error = new ErrorEvent(Error::forInvalidParams('private-error', 1), $request, $this->session, null);
+            $dispatcher->dispatch($error);
+            $dispatcher->dispatch($error);
+            $dispatcher->dispatch(new RequestEvent($request, $this->session));
+            $dispatcher->dispatch(new ResponseEvent(
+                new McpResponse(1, new CallToolResult([])),
+                $request,
+                $this->session,
+            ));
+        }
+        self::assertSame(4, $integration->flush()->accepted);
+        self::assertSame(0, $counts);
+        self::assertSame(['error', 'unknown', 'error', 'unknown'], array_column($this->batch['events'], 'outcome'));
+        foreach ($this->batch['events'] as $event) {
+            self::assertSame('mcp_request', $event['event_type']);
+            self::assertArrayNotHasKey('input_arguments', $event);
+            self::assertArrayNotHasKey('result_count', $event);
+            self::assertTrue(EventValidator::validate($event));
+        }
+        self::assertSame('test-init', $this->batch['events'][0]['client_name']);
+        self::assertArrayNotHasKey('mcp_protocol_version', $this->batch['events'][0]);
+        self::assertStringNotContainsString('private-', json_encode($this->batch));
+    }
+
+    #[DataProvider('clientIpCases')]
+    public function testClientIpUsesCurrentRequestAndIgnoresUntrustedHeaders(
+        mixed $remote,
+        ?Closure $resolver,
+        ?string $expected,
+    ): void {
+        $integration = new StreamableHttpIntegration(
+            $this->client,
+            metadata: ['client_ip' => '192.0.2.99'],
+            client_ip_resolver: $resolver,
+        );
+        $builder = $integration->track(Server::builder());
+        $dispatcher = (new ReflectionProperty($builder, 'eventDispatcher'))->getValue($builder);
+        $handler = $this->createMock(RequestHandlerInterface::class);
+        $handler->method('handle')->willReturnCallback(function () use ($dispatcher): Response {
+            $this->observe($dispatcher, 'search');
+            return new Response(200);
+        });
+        $request = new ServerRequest('POST', '/', [
+            'X-Forwarded-For' => '198.51.100.77',
+            'X-Real-IP' => '198.51.100.88',
+            'Forwarded' => 'for=198.51.100.99',
+        ], serverParams: ['REMOTE_ADDR' => $remote]);
+        $integration->process($request, $handler);
+        $integration->process($request->withMethod('GET'), $handler);
+        $integration->process($request->withMethod('DELETE'), $handler);
+        $this->observe($dispatcher, 'outside-request');
+        self::assertSame(6, $integration->flush()->accepted);
+        foreach (array_slice($this->batch['events'], 0, 5) as $event) {
+            self::assertSame($expected, $event['client_ip'] ?? null);
+            self::assertTrue(EventValidator::validate($event));
+        }
+        self::assertArrayNotHasKey('client_ip', $this->batch['events'][5]);
+    }
+
+    public function testClientIpValidatorRejectsMalformedMetadata(): void
+    {
+        foreach ([null, [], 12, '', 'host.test', '192.0.2.1:80', '192.0.2.1, 192.0.2.2'] as $ip) {
+            $this->client->startToolCall('search', ['client_ip' => $ip])->success();
+        }
+        self::assertSame('empty', $this->client->flush()->reason);
+    }
+
+    public static function clientIpCases(): iterable
+    {
+        yield 'direct IPv4' => ['192.0.2.10', null, '192.0.2.10'];
+        yield 'direct IPv6' => ['2001:db8::1', null, '2001:db8::1'];
+        yield 'missing address' => [null, null, null];
+        yield 'malformed address' => ['192.0.2.1:80', null, null];
+        yield 'non-string address' => [[], null, null];
+        yield 'application resolver' => ['127.0.0.1', static fn () => '198.51.100.1', '198.51.100.1'];
+        yield 'disabled capture' => ['192.0.2.10', static fn () => null, null];
+        yield 'invalid resolver' => ['192.0.2.10', static fn () => 'invalid', null];
+        yield 'failed resolver' => ['192.0.2.10', static function (): never {
+            throw new RuntimeException('resolver failed');
+        }, null];
     }
 
     protected function setUp(): void

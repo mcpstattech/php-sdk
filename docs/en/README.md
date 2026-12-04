@@ -115,13 +115,14 @@ and isolates concurrent Fibers. New Fibers do not automatically inherit HTTP con
 MCP calls involving sampling/elicitation remains unsupported.
 
 For POST, middleware supplies context to the dispatcher without creating a separate HTTP event.
-GET/DELETE produce http_request with the same shared metadata. The current request's protocol version
-wins over session and static metadata. Only a single Mcp-Protocol-Version value recognized by the installed
+GET/DELETE produce http_request with the same shared metadata. For handshake-era connections, the
+current request's protocol version wins over session and static metadata. For MCP 2026-07-28, the
+validated RequestMeta takes precedence. Only a single Mcp-Protocol-Version value recognized by the installed
 MCP SDK's ProtocolVersion enum is accepted. An absent header gives 2025-03-26, matching the tested transport.
 Empty, repeated, or unsupported values are not exported as HTTP request versions; the native
 ProtocolVersionMiddleware owns request rejection. The SDK changes no headers, arguments, responses, or access
-settings. Tool session IDs come from the MCP session, not an HTTP header override; GET/DELETE hash the session
-header. Do not supply mcp_protocol_version, session_id, or transport manually when using this integration.
+settings. Persistent tool session IDs come from the MCP session, not an HTTP header override;
+handshake-era GET/DELETE hash the session header. Do not supply mcp_protocol_version, session_id, or transport manually when using this integration.
 
 ### Counting with result_path
 
@@ -137,9 +138,30 @@ cannot be supplied together; configuration errors are reported when constructing
 With neither option, the previous root-list counting behavior is preserved. result_path is also an additional
 named argument to McpStat::track() and McpStatEventDispatcher.
 
+## initialize and tools/list
+
+track() and StreamableHttpIntegration automatically observe initialize and tools/list as
+`event_type=mcp_request`, including successful replies and JSON-RPC errors before any tools/call.
+They capture client/session metadata, IP when available, duration and outcome. Initialization parameters,
+tool catalogs, schemas, descriptions and pagination cursors are not captured. initialize reads client
+name/version from the request and protocol version from the successful server reply.
+Argument capture and result_counter/result_path apply only to tool calls.
+
+Manual integrations may call startMcpRequest('initialize')->initialized($negotiated_protocol_version)
+or startMcpRequest('tools/list')->success(). error(ErrorCategory::JSONRPC_ERROR, $code) and unknown()
+use the existing outcome contract. Other MCP methods are rejected. tool_name, input_arguments,
+result_count, content_count and HTTP fields are forbidden for mcp_request.
+
+These requests appear in the journal/live feed under MCP request and do not increase Calls.
+They count against the existing telemetry event quota. Repeated initialization does not identify a new
+person; repeated tools/list calls, including catalog pages, produce separate events.
+Only dispatched synchronous MCP requests are observed; notifications and requests rejected before the
+dispatcher are outside this scope. Update Metrix before deploying this SDK: older receivers reject
+mcp_request. No new ClickHouse columns are required for this event type.
+
 ## MCP integration with track()
 
-Install `mcp/sdk` in the application for automatic observation. The tested version is **0.7.1**,
+Install `mcp/sdk` in the application for automatic observation. The tested versions are **0.7.1 and 0.10.0**,
 used by integration tests. It provides RequestEvent, ResponseEvent, ErrorEvent and Builder::setEventDispatcher().
 An arbitrary release providing only ReferenceHandlerInterface is insufficient. This package does not install MCP
 automatically or update application dependencies.
@@ -169,13 +191,39 @@ eventDispatcher property with ReflectionProperty, then installs the wrapper thro
 This is the only access to Builder internals. Re-run integration tests when upgrading MCP SDK.
 An incompatible Builder is rejected before its dispatcher is replaced.
 
-McpStatEventDispatcher observes synchronous tools/call: success, isError, and JSON-RPC Error, including
+McpStatEventDispatcher observes synchronous initialize, tools/list and tools/call: success and JSON-RPC Error,
+plus isError for tool calls, including
 unknown tools and schema failures that reach CallToolRequest. Timing ends at the response event, with no
 telemetry I/O. Completion of suspended Fibers (sampling/elicitation), JSON parse failures, and authentication
 failures before MCP are not covered. transport is not guessed; supply it as metadata when known.
-Valid client name/version and protocol version come from the MCP session and override supplied metadata.
-session_id is hashed with SHA-256; the application supplies mcp_user_id after authentication.
+For handshake-era connections, valid client identity and protocol version come from the MCP session.
+For MCP 2026-07-28 they come from per-request metadata, as described below.
+Persistent session_id is hashed with SHA-256; the application supplies mcp_user_id after authentication.
 Session and request objects are never retained in the event buffer.
+
+### Protocol and mcp/sdk versions
+
+- `mcp/sdk 0.7.1`: MCP `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25`.
+- `mcp/sdk 0.10.0`: the same revisions plus MCP `2026-07-28`; requires PHP 8.2+.
+  The independent MCPStat core still supports PHP 8.1 without installing MCP dependencies.
+
+Use `Mcp\Server\Server::builder()` with 0.10.0 and `Mcp\Server::builder()` with 0.7.1.
+Events moved from `Mcp\Event` to `Mcp\Server\Event`; instrumentation accepts both APIs without
+installing global aliases. Package examples select the available server class.
+
+With 0.10.0, ordinary `Builder::build()` also serves MCP 2026-07-28 requests without `initialize`.
+Client identity and protocol version come from the validated per-request `RequestMeta`, populated
+by the native SDK from `params._meta`, ahead of HTTP/static metadata. Missing `clientInfo` means
+no exported client name/version. Temporary Session IDs are never exported as `session_id`, even
+if a stale ID remains in static metadata or HTTP headers. MCPStat does not synthesize analytics sessions.
+For persistent handshake-era HTTP sessions on 0.10.0, the application must call `$builder->setSession()`;
+without it, ephemeral session IDs are omitted too. The native SDK owns `server/discover`, header validation,
+and version selection; MCPStat does not emit a separate event for `server/discover`.
+
+MRTR is observed per attempt: `InputRequiredResult` produces `unknown` / `other`, without duration
+or successful result counts. A client retry is a separate event. Logical-call aggregation and background
+Tasks completion are not tracked. On 0.10.0, explicit `structuredContent: null` does not fall back to
+text JSON or count as an empty result with count 0.
 
 ### Arguments and result counts
 
@@ -311,6 +359,30 @@ GET and DELETE are supported: statuses 100–399 indicate success, 400–599 ind
 Unknown outcomes have no status or duration. POST is represented as a tool call.
 The application chooses observation boundaries, including how to measure streaming responses.
 
+## Client IP
+
+StreamableHttpIntegration captures `client_ip` from the current request's `REMOTE_ADDR` for tool calls
+and GET/DELETE events. Missing or invalid IPv4/IPv6 addresses are omitted. Request/Fiber isolation
+also applies to IP addresses. stdio has no automatic client IP.
+
+Forwarded, X-Forwarded-For and X-Real-IP are ignored. Behind a proxy, pass a `client_ip_resolver`
+callback that uses your application's trusted proxy configuration, for example:
+
+```php
+$integration = new StreamableHttpIntegration(
+    $client,
+    client_ip_resolver: static fn ($request) => $request->getAttribute('trusted_client_ip'),
+);
+```
+
+The application must set that trusted attribute. The callback receives the current ServerRequestInterface.
+A null/invalid return or an exception omits the IP without losing the event or falling back to REMOTE_ADDR.
+Use `static fn () => null` to disable capture. Static client_ip metadata is removed by the integration;
+manual startToolCall()/startHttpRequest() metadata may include a valid `client_ip`.
+McpStatHttpMiddleware also accepts `client_ip_resolver`. IP identifies an observed network endpoint,
+which may belong to a cloud service, and does not replace mcp_user_id.
+Update Metrix and apply its client_ip migration before using this SDK: older receivers reject the field.
+
 ## Delivery
 
 `flush()` synchronously sends the buffer to Metrix. The application chooses the delivery point:
@@ -386,9 +458,10 @@ php-cs-fixer fix --dry-run --diff --sequential
 ```
 
 Install PHP CS Fixer 3 separately; it uses `.php-cs-fixer.dist.php`.
-SDK tests use the package's own Composer autoloader and require-dev dependencies, including MCP SDK 0.7.1.
+SDK tests use the package's own Composer autoloader and require-dev dependencies, including MCP SDK 0.7.1 or 0.10.0.
 No CRM, Yii, or receiver is needed. McpFlowTest runs a real in-memory MCP exchange; IntegrationTest covers
-track(), dispatcher preservation, opt-in capture, redaction, and HTTP middleware, with no integration skips.
+track(), dispatcher preservation, opt-in capture, redaction, and HTTP middleware.
+ModernProtocolTest is skipped only on mcp/sdk 0.7.1; on 0.10.0 it checks HTTP, stdio, and MRTR.
 Isolated PHP-FPM and local fake Metrix check:
 
 ```sh
@@ -405,6 +478,7 @@ The MCP dispatcher and HTTP middleware remain in this package; track() is the re
 Argument capture is now explicit opt-in. See [CHANGELOG](../../CHANGELOG.md) for migration.
 
 [CI](../../.github/workflows/ci.yml) checks Composer, syntax, and tests on PHP 8.1–8.5,
-and style on PHP 8.1. A separate CI job installs without require-dev and runs
+with mcp/sdk 0.7.1, PHP 8.2–8.5 with mcp/sdk 0.10.0, and style on PHP 8.1.
+A separate CI job installs without require-dev and runs
 php tests/core_smoke.php to check the standalone core. Run the PHP-FPM check separately as above.
 The workflow does not publish the package. Git tags define versions; license: [MIT](../../LICENSE).

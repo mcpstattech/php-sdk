@@ -10,7 +10,7 @@ use McpStat\Transport\TransportInterface;
 
 require __DIR__ . '/bootstrap.php';
 
-if (class_exists('Mcp\\Server') || !class_exists(McpStat::class)) {
+if (class_exists('Mcp\\Server') || class_exists('Mcp\\Server\\Server') || !class_exists(McpStat::class)) {
     throw new RuntimeException('Run this check with no dev dependencies installed.');
 }
 $transport = new class () implements TransportInterface {

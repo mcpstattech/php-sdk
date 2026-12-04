@@ -75,8 +75,11 @@ final class ClientTest extends TestCase
         $client->startHttpRequest('DELETE')->httpResponse(403);
         $client->startHttpRequest('GET')->unknown(OutcomeReason::CONNECTION_LOST);
         $client->startHttpRequest('POST')->httpResponse(200);
+        $client->startMcpRequest('initialize', [
+            'mcp_protocol_version' => '2025-03-26',
+        ])->initialized('2025-11-25');
 
-        self::assertSame(4, $client->flush()->accepted);
+        self::assertSame(5, $client->flush()->accepted);
         self::assertSame(1, $client->getStats()['dropped']['invalid_event']);
         $events = $transport->batch['events'];
         foreach ($events as $event) {
@@ -95,6 +98,41 @@ final class ClientTest extends TestCase
         self::assertSame('unknown', $events[3]['outcome']);
         self::assertArrayNotHasKey('duration_ms', $events[3]);
         self::assertArrayNotHasKey('http_status_code', $events[3]);
+        self::assertSame('2025-11-25', $events[4]['mcp_protocol_version']);
+    }
+
+    public function testMcpRequestMetadataIsStrict(): void
+    {
+        $event = [
+            'event_id' => '550e8400-e29b-41d4-a716-446655440000',
+            'started_at' => (new DateTimeImmutable('now', new DateTimeZone('UTC')))->format('Y-m-d\TH:i:s.v\Z'),
+            'event_type' => 'mcp_request',
+            'outcome' => 'success',
+        ];
+        foreach (['initialize', 'tools/list'] as $method) {
+            $event['mcp_method'] = $method;
+            self::assertTrue(EventValidator::validate($event));
+            foreach ([
+                ['outcome' => 'error', 'error_category' => 'jsonrpc_error', 'jsonrpc_error_code' => -32602],
+                ['outcome' => 'unknown', 'outcome_reason' => 'connection_lost'],
+            ] as $fields) {
+                self::assertTrue(EventValidator::validate(array_replace($event, $fields)));
+            }
+            foreach ([
+                ['mcp_method' => 'tools/call'],
+                ['mcp_method' => 'ping'],
+                ['mcp_method' => null],
+                ['tool_name' => 'search'],
+                ['http_method' => 'GET'],
+                ['http_status_code' => 200],
+                ['input_arguments' => '{}'],
+                ['result_count' => 0],
+                ['content_count' => 1],
+                ['cursor' => 'private-cursor'],
+            ] as $fields) {
+                self::assertFalse(EventValidator::validate(array_replace($event, $fields)));
+            }
+        }
     }
 
     public function testToolArgumentsAndCountsAreValidated(): void

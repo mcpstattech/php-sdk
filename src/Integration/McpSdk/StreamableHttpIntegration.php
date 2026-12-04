@@ -34,6 +34,7 @@ final class StreamableHttpIntegration implements MiddlewareInterface
         private readonly ?Closure $result_counter = null,
         private readonly bool $capture_arguments = false,
         private readonly ?string $result_path = null,
+        private readonly ?Closure $client_ip_resolver = null,
     ) {
         if ($result_path !== null && ($result_counter !== null
             || !EventValidator::validString($result_path, 256) || in_array('', explode('.', $result_path), true))) {
@@ -45,6 +46,7 @@ final class StreamableHttpIntegration implements MiddlewareInterface
             $metadata = $fiber === null ? $this->request_metadata : ($this->fiber_metadata[$fiber] ?? []);
             return array_intersect_key($metadata, [
                 'transport' => true,
+                'client_ip' => true,
                 'mcp_protocol_version' => true,
             ]);
         };
@@ -53,7 +55,7 @@ final class StreamableHttpIntegration implements MiddlewareInterface
     public function track(Builder $builder): Builder
     {
         $metadata = $this->metadata;
-        unset($metadata['mcp_protocol_version'], $metadata['session_id']);
+        unset($metadata['mcp_protocol_version'], $metadata['session_id'], $metadata['client_ip']);
         $metadata['transport'] = 'streamable_http';
 
         return McpStat::track(
@@ -82,7 +84,7 @@ final class StreamableHttpIntegration implements MiddlewareInterface
         $fiber = Fiber::getCurrent();
         $previous = $fiber === null ? $this->request_metadata : ($this->fiber_metadata[$fiber] ?? []);
         $metadata = $this->metadata;
-        unset($metadata['mcp_protocol_version'], $metadata['session_id']);
+        unset($metadata['mcp_protocol_version'], $metadata['session_id'], $metadata['client_ip']);
         $metadata['transport'] = 'streamable_http';
         $http_method = null;
         try {
@@ -95,11 +97,22 @@ final class StreamableHttpIntegration implements MiddlewareInterface
                 $metadata['mcp_protocol_version'] = $version;
             }
             $session_id = $request->getHeaderLine('Mcp-Session-Id');
-            if ($session_id !== '') {
+            if ($version !== '2026-07-28' && $session_id !== '') {
                 $metadata['session_id'] = hash('sha256', $session_id);
             }
         } catch (Throwable) {
             $this->client->noteDrop('observation_error');
+        }
+        try {
+            // Заголовки прокси разрешает только приложение через свой доверенный resolver.
+            $client_ip = $this->client_ip_resolver !== null
+                ? ($this->client_ip_resolver)($request)
+                : ($request->getServerParams()['REMOTE_ADDR'] ?? null);
+            if (is_string($client_ip) && filter_var($client_ip, FILTER_VALIDATE_IP) !== false) {
+                $metadata['client_ip'] = $client_ip;
+            }
+        } catch (Throwable) {
+            // Ошибка определения IP не должна влиять на обработку запроса или терять событие.
         }
         if ($fiber === null) {
             $this->request_metadata = $metadata;

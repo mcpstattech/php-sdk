@@ -42,6 +42,20 @@ final class Client
         ], $metadata);
     }
 
+    /** Наблюдает initialize/tools/list; вызовы инструментов остаются в startToolCall(). */
+    public function startMcpRequest(string $mcp_method, array $metadata = []): CallObservation
+    {
+        if ($mcp_method === 'initialize') {
+            // Версия известна из ответа сервера, а не из HTTP-заголовка или статической настройки.
+            unset($metadata['mcp_protocol_version']);
+        }
+
+        return $this->startObservation([
+            'event_type' => 'mcp_request',
+            'mcp_method' => $mcp_method,
+        ], $metadata);
+    }
+
     public function startHttpRequest(string $http_method, array $metadata = []): CallObservation
     {
         return $this->startObservation([

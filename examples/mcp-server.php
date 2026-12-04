@@ -15,7 +15,8 @@ require dirname(__DIR__) . '/vendor/autoload.php';
 $client = new Client(new Config(
     api_key: (string) getenv('MCPSTAT_COUNTER_KEY'),
 ));
-$builder = Server::builder();
+$server_class = class_exists(\Mcp\Server\Server::class) ? \Mcp\Server\Server::class : Server::class;
+$builder = $server_class::builder();
 $builder->setServerInfo('example', '1.0.0');
 $builder->addTool(
     static fn (): CallToolResult => new CallToolResult([new TextContent('[]')]),

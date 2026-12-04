@@ -10,6 +10,9 @@ use Mcp\Event\ErrorEvent;
 use Mcp\Event\RequestEvent;
 use Mcp\Event\ResponseEvent;
 use Mcp\Server\Builder;
+use Mcp\Server\Event\ErrorEvent as ServerErrorEvent;
+use Mcp\Server\Event\RequestEvent as ServerRequestEvent;
+use Mcp\Server\Event\ResponseEvent as ServerResponseEvent;
 use McpStat\Integration\McpSdk\McpStatEventDispatcher;
 use Psr\EventDispatcher\EventDispatcherInterface;
 use ReflectionProperty;
@@ -29,8 +32,13 @@ final class McpStat
         ?string $result_path = null,
         ?Closure $metadata_provider = null,
     ): Builder {
-        if (!class_exists(RequestEvent::class) || !class_exists(ResponseEvent::class)
-            || !class_exists(ErrorEvent::class) || !method_exists($builder, 'setEventDispatcher')
+        if ((!class_exists(RequestEvent::class) || !class_exists(ResponseEvent::class)
+            || !class_exists(ErrorEvent::class))
+            && (!class_exists(ServerRequestEvent::class) || !class_exists(ServerResponseEvent::class)
+                || !class_exists(ServerErrorEvent::class))) {
+            throw new LogicException('Unsupported mcp/sdk: see the MCPStat compatibility documentation.');
+        }
+        if (!method_exists($builder, 'setEventDispatcher')
             || !property_exists(Builder::class, 'eventDispatcher')) {
             throw new LogicException('Unsupported mcp/sdk: see the MCPStat compatibility documentation.');
         }
