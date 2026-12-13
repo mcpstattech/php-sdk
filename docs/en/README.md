@@ -10,12 +10,11 @@ Source: [mcpstattech/php-sdk](https://github.com/mcpstattech/php-sdk).
 The package is available on [Packagist](https://packagist.org/packages/mcpstat/php-sdk):
 
 ```sh
-composer require mcpstat/php-sdk
+composer require "mcpstat/php-sdk:^0.6.0"
 ```
 
 Composer selects a stable version; no custom `repositories` configuration is required.
-This checkout prepares **0.5.0**, which is not published yet. Stable installation will not include
-these changes until a release tag is published. See [CHANGELOG](../../CHANGELOG.md) for migration from 0.3.
+See [CHANGELOG](../../CHANGELOG.md) for migration from 0.3 to 0.6.0.
 
 For local development, you can use a sibling `mcpstat-sdk/php-sdk` directory as a path repository.
 The path is relative to the consuming application's `composer.json`:

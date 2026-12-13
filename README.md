@@ -2,12 +2,12 @@
 
 PHP SDK for MCPStat telemetry: independent core and optional MCP integration in one package, without Yii.
 
-This checkout prepares **0.5.0 (unreleased)**. See [migration notes](CHANGELOG.md) for removed integrations.
+Upgrading to **0.6.0** from 0.3? See the [migration notes](CHANGELOG.md).
 
 ## Installation
 
 ```sh
-composer require mcpstat/php-sdk
+composer require "mcpstat/php-sdk:^0.6.0"
 ```
 
 Requires PHP 8.1+, ext-curl, and ext-mbstring.

@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.0 — Unreleased
+## 0.6.0 — 2026-12-13
 
 One package now combines a framework-independent telemetry core and optional MCP instrumentation.
 The Client, Config, CallObservation, FlushResult, validation, buffering, and transport APIs retain
@@ -54,8 +54,7 @@ PHP 8.1+, ext-curl, and ext-mbstring remain required; there are no third-party P
 
 ### Versioning
 
-0.4.0 was developed on main but was not tagged or published. This release includes those changes;
-there is no intermediate 0.4 release to install.
+Versions 0.4.0 and 0.5.0 were development builds on main. Version 0.6.0 includes both sets of changes.
 
 ### Migration from 0.3
 
